@@ -12,6 +12,7 @@ OWNER="federated-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
 
 echo "Preparing pinned federation identities and starting the two coordinator/node containers..."
 python3 scripts/prepare_federation.py
+export VAI_ALLOW_DEV_FAUCET=1
 docker compose up --build -d
 for _ in $(seq 1 120); do
   if python3 - "$BASE_A" "$BASE_B" <<'PY' >/dev/null 2>&1

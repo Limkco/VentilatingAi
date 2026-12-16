@@ -33,7 +33,7 @@ export PYTHONPATH="$PWD/src"
 ./scripts/start_federation.sh
 ```
 
-启动脚本在 Docker 命名卷中分别生成协调器签名密钥，读取 SHA-256 指纹并生成互相固定的 `deploy/runtime/` 配置，然后启动 Compose。首次本地演示可发放开发额度（**仅显式开启的开发 faucet，不是正式发行方式**）：
+启动脚本在 Docker 命名卷中分别生成协调器签名密钥，读取 SHA-256 指纹并生成互相固定的 `deploy/runtime/` 配置，然后启动 Compose。此教程启动器默认将 `VAI_ALLOW_DEV_FAUCET=1` 以便本机演示；直接运行 Compose 默认关闭 faucet，生产环境也应保持 `VAI_ALLOW_DEV_FAUCET=0`。首次本地演示可发放开发额度（**仅显式开启的开发 faucet，不是正式发行方式**）：
 
 ```bash
 python -m ventilating_ai.client --coordinator http://127.0.0.1:8787 \

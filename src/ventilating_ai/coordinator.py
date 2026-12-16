@@ -925,12 +925,13 @@ def maintenance(coordinator, stop):
 
 
 def main():
+    import os
     from . import __version__
     parser=argparse.ArgumentParser(description=f"VentilatingAI {__version__} coordinator")
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))
-    parser.add_argument("--allow-dev-faucet",action="store_true"); parser.add_argument("--audit-probability",type=float,default=0.5)
+    parser.add_argument("--allow-dev-faucet",action="store_true",default=os.environ.get("VAI_ALLOW_DEV_FAUCET","0")=="1"); parser.add_argument("--audit-probability",type=float,default=0.5)
     parser.add_argument("--task-timeout",type=float,default=300); parser.add_argument("--tls-cert",type=Path); parser.add_argument("--tls-key",type=Path)
     parser.add_argument("--coordinator-id",default="coord-local"); parser.add_argument("--public-url")
     parser.add_argument("--peers-file",type=Path,help="lines: URL COORDINATOR_ID sha256:PUBLIC_KEY_FINGERPRINT")
