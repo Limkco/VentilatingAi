@@ -12,13 +12,13 @@ from .crypto import (
 )
 from .http_client import ApiClientError, request_json
 from .model_adapter import run_local_model
-from .federation import read_seeds
+from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 
 
 def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
-                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None):
+                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None, long_poll_seconds=3.0):
     identity = ("node", worker_id, signing_key)
-    _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id},
+    _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id,"wait_seconds":long_poll_seconds},
                                identity=identity, ca_cert=ca_cert)
     task = response.get("task")
     if not task:
@@ -48,41 +48,56 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VentilatingAI worker node")
+    from . import __version__
+    parser = argparse.ArgumentParser(description=f"VentilatingAI {__version__} worker node")
+    parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", help="compatibility seed; prefer --seeds-file")
-    parser.add_argument("--seeds-file", type=Path, help="text file containing one coordinator URL per line")
+    parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin for a direct non-local coordinator URL")
+    parser.add_argument("--seeds-file", type=Path, help="seed lines: URL COORDINATOR_ID SHA256_FINGERPRINT")
     parser.add_argument("--worker-id", required=True)
     parser.add_argument("--data-dir", type=Path, default=Path(".vai/nodes"))
     parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--long-poll-seconds", type=float, default=3.0, help="outbound task long-poll duration (0 disables long polling)")
     parser.add_argument("--ollama-model", help="local Ollama model tag; if unavailable, marked placeholder fallback is used")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--model-timeout", type=float, default=120)
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
-    seed_urls = read_seeds(args.seeds_file)
-    if args.coordinator and args.coordinator.rstrip("/") not in seed_urls:
-        seed_urls.insert(0, args.coordinator.rstrip("/"))
-    if not seed_urls:
+    seed_entries = read_seed_entries(args.seeds_file)
+    if args.coordinator and args.coordinator.rstrip("/") not in [e.url for e in seed_entries]:
+        seed_entries.insert(0,Seed(args.coordinator.rstrip("/"),None,args.coordinator_fingerprint))
+    if not seed_entries:
         parser.error("provide --seeds-file or --coordinator")
+    seed_urls=[e.url for e in seed_entries]
+    seed_by_url={e.url:e for e in seed_entries}
+    verified=set()
+    def verify_seed(url):
+        if url not in verified:
+            verify_coordinator_pin(url,seed_by_url[url].fingerprint,args.ca_cert,expected_id=seed_by_url[url].coordinator_id)
+            verified.add(url)
     node_dir = args.data_dir / args.worker_id
     encryption_key = load_or_create_rsa(node_dir)
     signing_key = load_or_create_signing(node_dir)
+    device_key = load_or_create_signing(args.data_dir / ".device")
     register = {
         "worker_id": args.worker_id,
         "encryption_public_key": public_pem(encryption_key.public_key()),
         "signing_public_key": public_pem(signing_key.public_key()),
+        "device_public_key": public_pem(device_key.public_key()),
     }
     register["proof"] = b64(signing_key.sign(canonical_json(register)))
+    register["device_proof"] = b64(device_key.sign(canonical_json({"role":"worker","identity_id":args.worker_id,"device_public_key":register["device_public_key"]})))
     home_seed = None
     for seed in seed_urls:
         try:
+            verify_seed(seed)
             request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
             home_seed = seed
             print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
             break
-        except ApiClientError as exc:
-            print(f"[{args.worker_id}] seed unavailable ({type(exc).__name__}); trying next: {seed}", flush=True)
+        except (ApiClientError,FederationError) as exc:
+            print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
     if home_seed is None:
         raise SystemExit("No seed coordinator accepted node registration")
     last_heartbeat = 0.0
@@ -99,20 +114,23 @@ def main():
                     for candidate in seed_urls:
                         if candidate == home_seed: continue
                         try:
+                            verify_seed(candidate)
                             request_json(candidate, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
                             home_seed = candidate
                             print(f"[{args.worker_id}] changed home coordinator to {candidate}", flush=True)
                             break
-                        except ApiClientError:
+                        except (ApiClientError,FederationError):
                             continue
                 last_heartbeat = now
             worked = False
             for offset in range(len(seed_urls)):
                 seed = seed_urls[(seed_cursor + offset) % len(seed_urls)]
                 try:
+                    verify_seed(seed)
                     worked = process_one(seed, args.worker_id, encryption_key, signing_key,
-                                         args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert)
-                except ApiClientError:
+                                         args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert,
+                                         args.long_poll_seconds)
+                except (ApiClientError,FederationError):
                     continue
                 if worked:
                     seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)

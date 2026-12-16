@@ -4,13 +4,14 @@ cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 command -v docker >/dev/null || { echo "Docker is required for this cross-container demo." >&2; exit 2; }
 docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is required." >&2; exit 2; }
-SEEDS="deploy/host-seeds.txt"
+SEEDS="deploy/runtime/host-seeds.txt"
 BASE_A="http://127.0.0.1:8787"
 BASE_B="http://127.0.0.1:8788"
 mkdir -p .vai
 OWNER="federated-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
 
-echo "Starting two federated coordinators and two home-pinned nodes..."
+echo "Preparing pinned federation identities and starting the two coordinator/node containers..."
+python3 scripts/prepare_federation.py
 docker compose up --build -d
 for _ in $(seq 1 120); do
   if python3 - "$BASE_A" "$BASE_B" <<'PY' >/dev/null 2>&1
@@ -42,9 +43,17 @@ python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" g
 python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" ask \
   --owner "$OWNER" --privacy-mode worker-visible \
   --prompt "跨协调器演示：解释点对点协作。"
-owner_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" balance --owner "$OWNER" | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')
-worker_a_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" balance --owner worker-a | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')
-worker_b_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_B" --seeds-file "$SEEDS" balance --owner worker-b | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')
+read_balance() {
+  python3 -m ventilating_ai.client --coordinator "$1" --seeds-file "$SEEDS" balance --owner "$OWNER" | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])'
+}
+owner_balance=0; worker_a_balance=0; worker_b_balance=0
+for _ in $(seq 1 30); do
+  owner_balance=$(read_balance "$BASE_A" 2>/dev/null || echo 0)
+  worker_a_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" worker-balance --owner "$OWNER" --worker-id worker-a 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])' 2>/dev/null || echo 0)
+  worker_b_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_B" --seeds-file "$SEEDS" worker-balance --owner "$OWNER" --worker-id worker-b 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])' 2>/dev/null || echo 0)
+  [[ "$owner_balance" == 8 && "$worker_a_balance" == 1 && "$worker_b_balance" == 1 ]] && break
+  sleep 1
+done
 echo "Balances: owner(A)=$owner_balance, worker-a(A)=$worker_a_balance, worker-b(B)=$worker_b_balance"
 [[ "$owner_balance" == 8 && "$worker_a_balance" == 1 && "$worker_b_balance" == 1 ]] || {
   echo "Cross-coordinator point settlement mismatch" >&2

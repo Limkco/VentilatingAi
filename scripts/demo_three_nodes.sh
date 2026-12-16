@@ -36,7 +36,7 @@ OLLAMA_ARGS=()
 if [[ -n "${OLLAMA_MODEL:-}" ]]; then OLLAMA_ARGS=(--ollama-model "$OLLAMA_MODEL"); fi
 for id in node-1 node-2 node-3; do
   python -m ventilating_ai.node --coordinator "$BASE_URL" --worker-id "$id" \
-    --data-dir "$DEMO_DIR/nodes" --poll-interval 0.15 "${OLLAMA_ARGS[@]}" >"$DEMO_DIR/logs/${id}.log" 2>&1 &
+    --data-dir "$DEMO_DIR/nodes/$id" --poll-interval 0.15 "${OLLAMA_ARGS[@]}" >"$DEMO_DIR/logs/${id}.log" 2>&1 &
   PIDS+=("$!")
 done
 # Wait for signed registration proofs from all three workers.
@@ -54,7 +54,7 @@ python -m ventilating_ai.client --coordinator "$BASE_URL" ask --owner alice --pr
 echo
 python -m ventilating_ai.client --coordinator "$BASE_URL" balance --owner alice
 for id in node-1 node-2 node-3; do
-  python -m ventilating_ai.client --coordinator "$BASE_URL" balance --owner "$id"
+  python -m ventilating_ai.client --coordinator "$BASE_URL" worker-balance --worker-id "$id"
 done
 # Restart only the coordinator against the same SQLite file and prove balances survive.
 kill "${PIDS[0]}" 2>/dev/null || true
@@ -76,6 +76,6 @@ done
 echo "Balance after coordinator restart (SQLite persistence check):"
 python -m ventilating_ai.client --coordinator "$BASE_URL" balance --owner alice
 for id in node-1 node-2 node-3; do
-  python -m ventilating_ai.client --coordinator "$BASE_URL" balance --owner "$id"
+  python -m ventilating_ai.client --coordinator "$BASE_URL" worker-balance --worker-id "$id"
 done
 echo "Demo complete. Logs and generated keys are in $DEMO_DIR/logs and $DEMO_DIR/ (ignored by git)."

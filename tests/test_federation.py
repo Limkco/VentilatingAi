@@ -12,10 +12,8 @@ from ventilating_ai.crypto import (
 )
 from ventilating_ai.http_client import request_json
 from ventilating_ai.node import process_one
-from ventilating_ai.federation import read_seeds
-
-
-TOKEN = "test-federation-token-that-is-long-enough-0001"
+from ventilating_ai.federation import (FederationError, read_seeds, post_json,
+                                         verify_coordinator_pin)
 
 
 class FederatedCoordinatorTests(unittest.TestCase):
@@ -24,15 +22,19 @@ class FederatedCoordinatorTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.root = root
         self.a = Coordinator(root / "a.sqlite3", root / "a-keys", True, 0.0, 120,
-                             "coord-a", "http://127.0.0.1:0", [], TOKEN)
+                             "coord-a", "http://127.0.0.1:0", [])
         self.b = Coordinator(root / "b.sqlite3", root / "b-keys", True, 0.0, 120,
-                             "coord-b", "http://127.0.0.1:0", [], TOKEN)
+                             "coord-b", "http://127.0.0.1:0", [])
         self.server_a = self._server(self.a)
         self.server_b = self._server(self.b)
         self.a.public_url = f"http://127.0.0.1:{self.server_a.server_port}"
         self.b.public_url = f"http://127.0.0.1:{self.server_b.server_port}"
         self.a.peers = [self.b.public_url]
         self.b.peers = [self.a.public_url]
+        self.a.peer_fingerprints = {"coord-b":self.b.federation_fingerprint}
+        self.b.peer_fingerprints = {"coord-a":self.a.federation_fingerprint}
+        self.a.peer_ids_by_url = {self.b.public_url:"coord-b"}; self.a.peer_urls_by_id={"coord-b":self.b.public_url}
+        self.b.peer_ids_by_url = {self.a.public_url:"coord-a"}; self.b.peer_urls_by_id={"coord-a":self.a.public_url}
         self.threads = []
         for server in (self.server_a, self.server_b):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -40,10 +42,13 @@ class FederatedCoordinatorTests(unittest.TestCase):
             self.threads.append(thread)
         self.worker_enc = load_or_create_rsa(root / "worker" / "enc")
         self.worker_sign = load_or_create_signing(root / "worker" / "sign")
+        self.worker_device = load_or_create_signing(root / "worker" / "device")
         registration = {"worker_id": "worker-b",
                         "encryption_public_key": public_pem(self.worker_enc.public_key()),
-                        "signing_public_key": public_pem(self.worker_sign.public_key())}
+                        "signing_public_key": public_pem(self.worker_sign.public_key()),
+                        "device_public_key":public_pem(self.worker_device.public_key())}
         registration["proof"] = b64(self.worker_sign.sign(canonical_json(registration)))
+        registration["device_proof"] = b64(self.worker_device.sign(canonical_json({"role":"worker","identity_id":"worker-b","device_public_key":registration["device_public_key"]})))
         with self.b.connect() as db:
             self.b.register_worker(db, registration)
         # Simulate peer anti-entropy after the worker is registered at B.
@@ -70,18 +75,41 @@ class FederatedCoordinatorTests(unittest.TestCase):
 
     def test_seed_file_is_configurable_and_deduplicated(self):
         path = self.root / "seeds.txt"
-        path.write_text("# seed list\nhttp://one.invalid:8787\n\nhttp://two.invalid:8788 # backup\nhttp://one.invalid:8787\n", encoding="utf-8")
+        path.write_text("# url id fingerprint\nhttp://one.invalid:8787 coord-a " + "a"*64 + "\n\nhttp://two.invalid:8788 coord-b sha256:" + "b"*64 + " # backup\nhttp://one.invalid:8787 coord-a " + "a"*64 + "\n", encoding="utf-8")
         self.assertEqual(read_seeds(path), ["http://one.invalid:8787", "http://two.invalid:8788"])
+
+    def test_seed_fingerprint_mismatch_is_rejected(self):
+        with self.assertRaises(FederationError):
+            verify_coordinator_pin(self.a.public_url,self.b.federation_fingerprint,expected_id="coord-a")
+
+    def test_coordinator_impersonation_with_unpinned_key_is_rejected(self):
+        attacker=load_or_create_signing(self.root / "attacker")
+        with self.assertRaises(FederationError):
+            post_json(self.a.public_url,"/v1/federation/snapshot",{"coordinator_id":"coord-b"},attacker,"coord-b")
+
+    def test_worker_claim_uses_bounded_outbound_long_poll(self):
+        import time
+        started=time.monotonic()
+        _,response=request_json(self.b.public_url,"POST","/v1/workers/claim",
+                                {"worker_id":"worker-b","wait_seconds":0.25},
+                                identity=("node","worker-b",self.worker_sign))
+        elapsed=time.monotonic()-started
+        self.assertIsNone(response["task"])
+        self.assertGreaterEqual(elapsed,0.2)
+        self.assertLess(elapsed,1.5)
 
     def test_remote_worker_dispatch_forwards_result_and_settles_at_home(self):
         root = Path(self.temp.name)
         client_enc = load_or_create_rsa(root / "client" / "enc")
         client_sign = load_or_create_signing(root / "client" / "sign")
         owner = "federated-alice"
+        client_device=load_or_create_signing(root / "client" / "device")
         client_reg = {"owner_id": owner,
                       "encryption_public_key": public_pem(client_enc.public_key()),
-                      "signing_public_key": public_pem(client_sign.public_key())}
+                      "signing_public_key": public_pem(client_sign.public_key()),
+                      "device_public_key":public_pem(client_device.public_key())}
         client_reg["proof"] = b64(client_sign.sign(canonical_json(client_reg)))
+        client_reg["device_proof"] = b64(client_device.sign(canonical_json({"role":"client","identity_id":owner,"device_public_key":client_reg["device_public_key"]})))
         request_json(self.a.public_url, "POST", "/v1/clients/register", client_reg)
         identity = ("client", owner, client_sign)
         with self.a.connect() as db:
@@ -116,7 +144,8 @@ class FederatedCoordinatorTests(unittest.TestCase):
         # Recreate coordinator A from its SQLite/key files, then restore the same URL.
         down_port = self.server_a.server_port
         self.a = Coordinator(self.root / "a.sqlite3", self.root / "a-keys", True, 0.0, 120,
-                             "coord-a", down_url, [self.b.public_url], TOKEN)
+                             "coord-a", down_url, [self.b.public_url], {"coord-b":self.b.federation_fingerprint},
+                             {self.b.public_url:"coord-b"})
         self.server_a = self._server(self.a, down_port)
         thread = threading.Thread(target=self.server_a.serve_forever, daemon=True)
         thread.start(); self.threads[0] = thread
@@ -135,7 +164,7 @@ class FederatedCoordinatorTests(unittest.TestCase):
             summary = replica is not None
         self.assertEqual(owner_balance, 4)
         self.assertEqual(worker_balance, 1)
-        self.assertAlmostEqual(reputation, 1.02)
+        self.assertAlmostEqual(reputation, 0.02)
         self.assertTrue(summary)
         replica_snapshot=json.loads(replica["snapshot_json"])
         self.assertEqual(replica_snapshot["status"],"complete")

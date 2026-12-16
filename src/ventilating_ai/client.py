@@ -16,33 +16,48 @@ from .crypto import (
     load_rsa_public, public_pem, unb64,
 )
 from .http_client import ApiClientError, request_json
-from .federation import read_seeds
+from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 
 
-def coordinator_urls(args):
-    urls = read_seeds(args.seeds_file)
-    primary = args.coordinator.rstrip("/") if args.coordinator else None
-    if primary and primary in urls:
-        urls.remove(primary)
-    return ([primary] if primary else []) + urls
+def coordinator_entries(args):
+    entries=read_seed_entries(args.seeds_file)
+    primary=args.coordinator.rstrip("/") if args.coordinator else None
+    if primary:
+        pinned=next((e for e in entries if e.url==primary),None)
+        entries=[e for e in entries if e.url!=primary]
+        entries.insert(0,pinned or Seed(primary,None,args.coordinator_fingerprint))
+    return entries
+
+
+def verify_seed(args, entry):
+    cache=getattr(args,"_verified_coordinators",set())
+    if entry.url not in cache:
+        verify_coordinator_pin(entry.url,entry.fingerprint,args.ca_cert,expected_id=entry.coordinator_id)
+        cache.add(entry.url)
+        args._verified_coordinators=cache
+    return entry.url
 
 
 def client_context(args, owner):
     state_dir = args.state_dir / owner
     encryption_key = load_or_create_rsa(state_dir)
     signing_key = load_or_create_signing(state_dir)
+    device_key = load_or_create_signing(args.state_dir / ".device")
     registration = {
         "owner_id": owner,
         "encryption_public_key": public_pem(encryption_key.public_key()),
         "signing_public_key": public_pem(signing_key.public_key()),
+        "device_public_key": public_pem(device_key.public_key()),
     }
     registration["proof"] = b64(signing_key.sign(canonical_json(registration)))
+    registration["device_proof"] = b64(device_key.sign(canonical_json({"role":"client","identity_id":owner,"device_public_key":registration["device_public_key"]})))
     registered = 0
-    for url in coordinator_urls(args):
+    for entry in coordinator_entries(args):
         try:
+            url=verify_seed(args,entry)
             request_json(url, "POST", "/v1/clients/register", registration, ca_cert=args.ca_cert)
             registered += 1
-        except ApiClientError:
+        except (ApiClientError,FederationError):
             continue
     if not registered:
         raise SystemExit("No seed coordinator is reachable for client registration")
@@ -51,13 +66,33 @@ def client_context(args, owner):
 
 def request_any(args, method, path, payload, identity):
     last_error = None
-    for url in coordinator_urls(args):
+    for entry in coordinator_entries(args):
         try:
+            url=verify_seed(args,entry)
             _, result = request_json(url, method, path, payload, identity=identity, ca_cert=args.ca_cert)
             return url, result
-        except ApiClientError as exc:
+        except (ApiClientError,FederationError) as exc:
             last_error = exc
     raise last_error or ApiClientError("no coordinator seeds configured")
+
+
+def friendly_api_error(exc):
+    text=str(exc)
+    if "HTTP 402" in text:
+        return "点数不足：先通过已完成任务获得点数，或仅在本机开发演示中使用 grant-demo。"
+    if "HTTP 429" in text:
+        return "请求触发速率/节点容量限制：稍后重试，或减少并发任务。"
+    if "HTTP 422" in text:
+        return "当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
+    if "HTTP 401" in text or "fingerprint" in text.lower():
+        return "身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
+    if "HTTP 409" in text and ("capacity" in text.lower() or "eligible" in text.lower()):
+        return "当前没有可接单节点：节点可能离线或已达并发/每小时额度，请稍后重试。"
+    if "HTTP 409" in text:
+        return "请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
+    if "urlopen" in text.lower() or "connection" in text.lower() or "timed out" in text.lower():
+        return "协调器暂时不可达：检查种子地址、网络和 TLS 证书后重试。"
+    return text
 
 
 def get_status(args, task_id, owner, identity):
@@ -67,12 +102,13 @@ def get_status(args, task_id, owner, identity):
 def command_ask(args, encryption_key, signing_key, identity):
     base_url = None
     workers = []
-    for candidate_url in coordinator_urls(args):
+    for entry in coordinator_entries(args):
         try:
+            candidate_url=verify_seed(args,entry)
             workers = request_json(candidate_url, "GET", "/v1/workers", identity=identity, ca_cert=args.ca_cert)[1]["workers"]
             base_url = candidate_url
             break
-        except ApiClientError:
+        except (ApiClientError,FederationError):
             continue
     if base_url is None:
         raise SystemExit("No coordinator seed is reachable")
@@ -127,6 +163,21 @@ def command_ask(args, encryption_key, signing_key, identity):
             print("Result:")
             print(json.dumps(result, ensure_ascii=False, indent=2))
             print("Signature: verified; result decrypted locally")
+            try:
+                _, balance = request_any(args,"GET",f"/v1/accounts/{quote(args.owner)}/balance",None,identity)
+                print(f"Balance: {balance['balance']} point(s)")
+                reps={}
+                for entry in coordinator_entries(args):
+                    try:
+                        url=verify_seed(args,entry)
+                        listed=request_json(url,"GET","/v1/workers",identity=identity,ca_cert=args.ca_cert)[1]["workers"]
+                        reps.update({w["worker_id"]:w["reputation"] for w in listed})
+                    except (ApiClientError,FederationError):
+                        continue
+                assigned=accepted.get("assigned_workers",[])
+                print("Reputation: " + ", ".join(f"{wid}={reps.get(wid,'pending sync')}" for wid in assigned))
+            except (ApiClientError,FederationError):
+                print("Balance/reputation temporarily unavailable; run `balance` or `workers` to retry.")
             return
         if status["status"] in ("rejected", "failed", "expired"):
             raise SystemExit(f"Task {status['status']}: {status.get('error') or 'no result accepted'}")
@@ -135,9 +186,12 @@ def command_ask(args, encryption_key, signing_key, identity):
 
 
 def main():
+    from . import __version__
     parser = argparse.ArgumentParser(description="VentilatingAI owner client")
+    parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", default="http://127.0.0.1:8787")
-    parser.add_argument("--seeds-file", type=Path, help="text file of coordinator URLs for failover/discovery")
+    parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin when --coordinator is not in the seed file")
+    parser.add_argument("--seeds-file", type=Path, help="seed lines: URL COORDINATOR_ID SHA256_FINGERPRINT")
     parser.add_argument("--state-dir", type=Path, default=Path(".vai/clients"))
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -150,6 +204,9 @@ def main():
     balance.add_argument("--owner", default="alice")
 
     sub.add_parser("workers", help="list local and federated workers")
+    worker_balance=sub.add_parser("worker-balance",help="show this Worker identity's earned points and reputation")
+    worker_balance.add_argument("--worker-id",required=True)
+    worker_balance.add_argument("--owner",default="alice",help="client identity used to read the public Worker profile")
 
     ask = sub.add_parser("ask", help="submit one encrypted text question")
     ask.add_argument("--owner", default="alice")
@@ -176,13 +233,16 @@ def main():
         elif args.command == "workers":
             _, result = request_any(args, "GET", "/v1/workers", None, identity)
             print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == "worker-balance":
+            _, result=request_any(args,"GET",f"/v1/workers/{quote(args.worker_id)}/balance",None,identity)
+            print(json.dumps(result,indent=2))
         elif args.command == "ask":
             command_ask(args, encryption_key, signing_key, identity)
         elif args.command == "status":
             _, status = get_status(args, args.task_id, owner, identity)
             print(json.dumps(status, ensure_ascii=False, indent=2))
-    except ApiClientError as exc:
-        raise SystemExit(str(exc)) from exc
+    except (ApiClientError,FederationError) as exc:
+        raise SystemExit(friendly_api_error(exc)) from exc
 
 
 if __name__ == "__main__":

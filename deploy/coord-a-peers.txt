@@ -1,2 +1,2 @@
-# Coordinator peer URLs reachable from the Docker bridge.
-http://coordinator-b:8788
+# Runtime peer pins are generated into deploy/runtime/coord-a-peers.txt by scripts/prepare_federation.py.
+# Each line format: https://peer.example:8787 peer-coordinator-id sha256:<64-hex-SPKI-fingerprint>

@@ -19,18 +19,19 @@ from .crypto import (
     b64, canonical_json, digest, load_ed25519_public, load_or_create_signing,
     public_pem, unb64,
 )
-from .federation import FederationError, post_json, read_seeds, verify_federation_request
+from .federation import (FederationError, load_or_create_federation_key, post_json,
+                         public_key_fingerprint, read_seed_entries, verify_federation_request)
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS workers (
  worker_id TEXT PRIMARY KEY, encryption_public_key TEXT NOT NULL,
- signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 1.0
+ signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 0.0
 );
 CREATE TABLE IF NOT EXISTS remote_workers (
  worker_id TEXT PRIMARY KEY, home_coord_id TEXT NOT NULL, home_coord_url TEXT NOT NULL,
  encryption_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL,
- reputation REAL NOT NULL DEFAULT 1.0
+ reputation REAL NOT NULL DEFAULT 0.0
 );
 CREATE TABLE IF NOT EXISTS peer_summaries (
  peer_id TEXT PRIMARY KEY, ledger_seq INTEGER NOT NULL, ledger_hash TEXT NOT NULL, seen_at REAL NOT NULL
@@ -45,7 +46,7 @@ CREATE TABLE IF NOT EXISTS foreign_tasks (
  client_public_key TEXT NOT NULL, client_signing_public_key TEXT NOT NULL,
  envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
  deadline REAL NOT NULL, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0,
- result_json TEXT, result_digest TEXT,
+ result_json TEXT, result_digest TEXT, completed_at REAL,
  PRIMARY KEY(task_id,worker_id)
 );
 CREATE TABLE IF NOT EXISTS federation_outbox (
@@ -86,6 +87,13 @@ CREATE TABLE IF NOT EXISTS auth_nonces (
  role TEXT NOT NULL, key_id TEXT NOT NULL, nonce TEXT NOT NULL, seen_at REAL NOT NULL,
  PRIMARY KEY(role,key_id,nonce)
 );
+CREATE TABLE IF NOT EXISTS identity_bindings (
+ role TEXT NOT NULL, identity_id TEXT NOT NULL, device_fingerprint TEXT NOT NULL,
+ registered_at REAL NOT NULL, PRIMARY KEY(role,identity_id), UNIQUE(role,device_fingerprint)
+);
+CREATE TABLE IF NOT EXISTS registration_attempts (
+ source_ip TEXT NOT NULL, role TEXT NOT NULL, identity_id TEXT NOT NULL, created_at REAL NOT NULL
+);
 """
 
 
@@ -97,7 +105,7 @@ class ApiError(Exception):
 class Coordinator:
     def __init__(self, database: Path, data_dir: Path, allow_dev_faucet=False,
                  audit_probability=0.5, task_timeout=300, coordinator_id="coord-local",
-                 public_url="http://127.0.0.1:8787", peers=None, federation_token=""):
+                 public_url="http://127.0.0.1:8787", peers=None, peer_fingerprints=None, peer_ids_by_url=None):
         database.parent.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.database = database
@@ -107,9 +115,11 @@ class Coordinator:
         self.coordinator_id = coordinator_id
         self.public_url = public_url.rstrip("/")
         self.peers = [url.rstrip("/") for url in (peers or []) if url.rstrip("/") != self.public_url]
-        self.federation_token = federation_token
-        if self.peers and len(self.federation_token) < 32:
-            raise ValueError("federation token must be at least 32 characters when peers are configured")
+        self.peer_fingerprints = dict(peer_fingerprints or {})
+        self.peer_ids_by_url = {url.rstrip("/"):peer_id for url,peer_id in (peer_ids_by_url or {}).items()}
+        self.peer_urls_by_id = {peer_id:url for url,peer_id in self.peer_ids_by_url.items()}
+        self.federation_key = load_or_create_federation_key(data_dir)
+        self.federation_fingerprint = public_key_fingerprint(public_pem(self.federation_key.public_key()))
         self.lock = threading.RLock()
         self.ledger_key = load_or_create_signing(data_dir / "ledger-key")
         with self.connect() as db:
@@ -136,6 +146,14 @@ class Coordinator:
         task_worker_columns = {r[1] for r in db.execute("PRAGMA table_info(task_workers)")}
         if "worker_coord_url" not in task_worker_columns:
             db.execute("ALTER TABLE task_workers ADD COLUMN worker_coord_url TEXT NOT NULL DEFAULT ''")
+        foreign_columns = {r[1] for r in db.execute("PRAGMA table_info(foreign_tasks)")}
+        if "completed_at" not in foreign_columns:
+            db.execute("ALTER TABLE foreign_tasks ADD COLUMN completed_at REAL")
+        # Legacy identities that never completed work must not inherit the old default reputation.
+        for row in db.execute("SELECT worker_id FROM workers").fetchall():
+            completed=db.execute("SELECT 1 FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status='complete' LIMIT 1",(row[0],)).fetchone()
+            if not completed:
+                db.execute("UPDATE workers SET reputation=0.0 WHERE worker_id=?",(row[0],))
 
     def add_event(self, db, event_type, payload):
         previous = db.execute("SELECT event_hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
@@ -166,7 +184,7 @@ class Coordinator:
         for url in self.peers:
             try:
                 _, ack = post_json(url, "/v1/federation/snapshot", snapshot,
-                                   self.federation_token, self.coordinator_id)
+                                   self.federation_key, self.coordinator_id)
                 if ack.get("ok"):
                     succeeded += 1
             except FederationError:
@@ -178,6 +196,8 @@ class Coordinator:
         coordinator_url = body.get("coordinator_url")
         if coordinator_id != peer_id or not isinstance(coordinator_url, str):
             raise ApiError(400, "federation identity mismatch")
+        if coordinator_url.rstrip("/") != self.peer_urls_by_id.get(peer_id):
+            raise ApiError(401,"peer advertised a URL outside its pinned configuration")
         if coordinator_url.rstrip("/") == self.public_url:
             raise ApiError(400, "peer snapshot points back to this coordinator")
         workers = body.get("workers", [])
@@ -275,6 +295,8 @@ class Coordinator:
         assignments=body.get("assignments")
         if not isinstance(origin_url,str) or not isinstance(deadline,(int,float)) or not isinstance(assignments,list) or not assignments:
             raise ApiError(400,"malformed federated dispatch")
+        if origin_url.rstrip("/") != self.peer_urls_by_id.get(peer_id):
+            raise ApiError(401,"dispatch origin URL does not match the pinned peer")
         existing_client=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
         if existing_client and (existing_client["encryption_public_key"]!=declaration["client_public_key"] or existing_client["signing_public_key"]!=signing):
             raise ApiError(409,"client identity key collision in federation")
@@ -282,8 +304,11 @@ class Coordinator:
                    (owner,declaration["client_public_key"],signing,time.time()))
         for item in assignments:
             worker_id=self._id(item.get("worker_id"),"worker_id")
-            if not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+            hosted=db.execute("SELECT reputation FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+            if not hosted:
                 raise ApiError(404,"dispatch names a worker not hosted by this coordinator")
+            if not self.worker_has_capacity(db,worker_id,hosted["reputation"]):
+                raise ApiError(429,"worker admission limit reached; retry after current work or the hourly quota")
             if declaration.get("envelopes",{}).get(worker_id)!=item.get("envelope"):
                 raise ApiError(400,"dispatch envelope is not covered by owner signature")
             db.execute("INSERT OR IGNORE INTO foreign_tasks(task_id,worker_id,role,origin_coord_id,origin_coord_url,owner_id,client_public_key,client_signing_public_key,envelope_json,deadline) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -308,6 +333,9 @@ class Coordinator:
         amount=body.get("amount")
         if amount!=1 or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
             raise ApiError(400,"invalid remote worker credit")
+        earned=db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=? AND origin_coord_id=? AND state='complete' AND completed_at IS NOT NULL",(task_id,worker_id,peer_id)).fetchone()
+        if not earned:
+            raise ApiError(403,"points are credited only after this coordinator confirms a completed task")
         try: db.execute("INSERT INTO federation_credits(task_id,worker_id,amount) VALUES(?,?,?)",(task_id,worker_id,amount))
         except sqlite3.IntegrityError: return 200,{"ok":True,"duplicate":True}
         self.ensure_account(db,worker_id)
@@ -321,6 +349,8 @@ class Coordinator:
         delta=body.get("delta")
         if delta not in (-0.15,0.02) or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
             raise ApiError(400,"invalid federated reputation update")
+        earned=db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=? AND origin_coord_id=? AND state='complete' AND completed_at IS NOT NULL",(task_id,worker_id,peer_id)).fetchone()
+        if not earned: raise ApiError(403,"reputation changes require a completed task confirmed by this coordinator")
         try: db.execute("INSERT INTO federation_reputation(task_id,worker_id,delta) VALUES(?,?,?)",(task_id,worker_id,delta))
         except sqlite3.IntegrityError: return 200,{"ok":True,"duplicate":True}
         db.execute("UPDATE workers SET reputation=MIN(5.0,MAX(0.0,reputation+?)) WHERE worker_id=?",(delta,worker_id))
@@ -338,12 +368,12 @@ class Coordinator:
             try:
                 payload=json.loads(row["payload_json"])
                 post_json(row["destination"],row["path"],payload,
-                          self.federation_token,self.coordinator_id,timeout=2.0)
+                          self.federation_key,self.coordinator_id,timeout=2.0)
                 with self.lock, self.connect() as db:
                     if row["path"]=="/v1/federation/result":
                         result=payload.get("result",{})
-                        db.execute("UPDATE foreign_tasks SET state='complete',envelope_json='{}',result_json=NULL WHERE task_id=? AND worker_id=?",
-                                   (result.get("task_id"),result.get("worker_id")))
+                        db.execute("UPDATE foreign_tasks SET state='complete',envelope_json='{}',result_json=NULL,completed_at=? WHERE task_id=? AND worker_id=?",
+                                   (time.time(),result.get("task_id"),result.get("worker_id")))
                     db.execute("DELETE FROM federation_outbox WHERE id=?",(row["id"],))
             except FederationError:
                 with self.lock, self.connect() as db:
@@ -371,7 +401,7 @@ class Coordinator:
         delivered=0
         for url in self.peers:
             try:
-                post_json(url,"/v1/federation/replica",payload,self.federation_token,self.coordinator_id)
+                post_json(url,"/v1/federation/replica",payload,self.federation_key,self.coordinator_id)
                 delivered+=1
             except FederationError:
                 self.enqueue_federation(db,url,"/v1/federation/replica",payload)
@@ -386,20 +416,22 @@ class Coordinator:
     def authorize(self, method, target, headers, raw_body):
         """Verify replay-protected request signature. Only health/key bootstrap are public."""
         path = urlparse(target).path
-        if (method == "GET" and path in ("/health", "/v1/ledger/public-key")) or path in (
+        if (method == "GET" and path in ("/health", "/v1/ledger/public-key", "/v1/coordinator/public-key")) or path in (
                 "/v1/workers/register", "/v1/clients/register"):
             return None
         if path.startswith("/v1/federation/"):
-            if not self.federation_token:
-                raise ApiError(503, "coordinator federation is not configured")
             peer_id = headers.get("X-VAI-Federation-ID", "")
+            expected_fingerprint = self.peer_fingerprints.get(peer_id)
+            if not expected_fingerprint:
+                raise ApiError(401, "coordinator is not in the pinned peer list")
             try:
-                _, nonce = verify_federation_request(self.federation_token, method, target, headers, raw_body)
+                _, nonce = verify_federation_request(method, target, headers, raw_body, expected_fingerprint)
             except FederationError as exc:
                 raise ApiError(401, str(exc)) from exc
             if not peer_id or peer_id == self.coordinator_id:
                 raise ApiError(401, "invalid federation peer identity")
             with self.lock, self.connect() as db:
+                db.execute("DELETE FROM auth_nonces WHERE seen_at<?",(time.time()-180,))
                 try:
                     db.execute("INSERT INTO auth_nonces(role,key_id,nonce,seen_at) VALUES('federation',?,?,?)",
                                (peer_id, nonce, time.time()))
@@ -440,35 +472,66 @@ class Coordinator:
                 raise ApiError(401, "request nonce was already used") from exc
         return role, key_id
 
-    def register_worker(self, db, body):
+    def _verify_registration_binding(self, db, role, identity_id, body, identity_signing, source_ip):
+        device_pem=body.get("device_public_key","")
+        fields={k:body[k] for k in body if k not in ("proof","device_proof")}
+        try:
+            device=load_ed25519_public(device_pem)
+            device_message={"role":role,"identity_id":identity_id,"device_public_key":device_pem}
+            device.verify(unb64(body.get("device_proof","")),canonical_json(device_message))
+            identity_signing.verify(unb64(body.get("proof","")),canonical_json(fields))
+        except Exception as exc:
+            raise ApiError(401,"identity/device binding proof is invalid") from exc
+        fingerprint=public_key_fingerprint(device_pem)
+        binding=db.execute("SELECT device_fingerprint FROM identity_bindings WHERE role=? AND identity_id=?",(role,identity_id)).fetchone()
+        if binding and binding["device_fingerprint"]!=fingerprint:
+            raise ApiError(409,"identity is already bound to a different device key")
+        claimed=db.execute("SELECT identity_id FROM identity_bindings WHERE role=? AND device_fingerprint=?",(role,fingerprint)).fetchone()
+        if claimed and claimed["identity_id"]!=identity_id:
+            raise ApiError(409,"this device is already bound to another identity; identity rotation requires an explicit recovery process")
+        if not binding:
+            cutoff=time.time()-3600
+            db.execute("DELETE FROM registration_attempts WHERE created_at<?",(cutoff,))
+            count=db.execute("SELECT COUNT(*) FROM registration_attempts WHERE source_ip=? AND role=? AND created_at>?",(source_ip,role,cutoff)).fetchone()[0]
+            if count>=5:
+                raise ApiError(429,"registration limit reached for this network; try again later")
+            db.execute("INSERT INTO registration_attempts(source_ip,role,identity_id,created_at) VALUES(?,?,?,?)",(source_ip,role,identity_id,time.time()))
+            db.execute("INSERT INTO identity_bindings(role,identity_id,device_fingerprint,registered_at) VALUES(?,?,?,?)",(role,identity_id,fingerprint,time.time()))
+        return fingerprint
+
+    def register_worker(self, db, body, source_ip="local"):
         worker_id = self._id(body.get("worker_id"), "worker_id")
         enc, signing = body.get("encryption_public_key", ""), body.get("signing_public_key", "")
-        fields = {k: body[k] for k in ("worker_id", "encryption_public_key", "signing_public_key") if k in body}
+        fields = {k: body[k] for k in body if k not in ("proof","device_proof")}
         try:
             from .crypto import load_rsa_public
             load_rsa_public(enc)
             pub = load_ed25519_public(signing)
-            pub.verify(unb64(body.get("proof", "")), canonical_json(fields))
+            device_fingerprint=self._verify_registration_binding(db,"worker",worker_id,body,pub,source_ip)
+        except ApiError:
+            raise
         except Exception as exc:
             raise ApiError(401, "worker registration proof is invalid") from exc
         existing = db.execute("SELECT encryption_public_key,signing_public_key FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
         if existing and (existing["encryption_public_key"] != enc or existing["signing_public_key"] != signing):
             raise ApiError(409, "worker key rotation is not supported; refusing key replacement")
-        db.execute("INSERT INTO workers(worker_id,encryption_public_key,signing_public_key,last_seen) VALUES(?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen",
+        db.execute("INSERT INTO workers(worker_id,encryption_public_key,signing_public_key,last_seen,reputation) VALUES(?,?,?,?,0.0) ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen",
                    (worker_id, enc, signing, time.time()))
         self.ensure_account(db, worker_id)
-        self.add_event(db, "worker_registered", {"worker_id": worker_id})
-        return 200, {"worker_id": worker_id, "registered": True}
+        self.add_event(db, "worker_registered", {"worker_id": worker_id,"device_fingerprint":device_fingerprint})
+        return 200, {"worker_id": worker_id, "registered": True, "reputation":0.0 if not existing else None}
 
-    def register_client(self, db, body):
+    def register_client(self, db, body, source_ip="local"):
         owner = self._id(body.get("owner_id"), "owner_id")
         enc, signing = body.get("encryption_public_key", ""), body.get("signing_public_key", "")
-        fields = {k: body[k] for k in ("owner_id", "encryption_public_key", "signing_public_key") if k in body}
+        fields = {k:body[k] for k in body if k not in ("proof","device_proof")}
         try:
             from .crypto import load_rsa_public
             load_rsa_public(enc)
             pub = load_ed25519_public(signing)
-            pub.verify(unb64(body.get("proof", "")), canonical_json(fields))
+            device_fingerprint=self._verify_registration_binding(db,"client",owner,body,pub,source_ip)
+        except ApiError:
+            raise
         except Exception as exc:
             raise ApiError(401, "client registration proof is invalid") from exc
         existing = db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?", (owner,)).fetchone()
@@ -477,7 +540,7 @@ class Coordinator:
         db.execute("INSERT INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?) ON CONFLICT(owner_id) DO UPDATE SET registered_at=excluded.registered_at",
                    (owner, enc, signing, time.time()))
         self.ensure_account(db, owner)
-        return 200, {"owner_id": owner, "registered": True}
+        return 200, {"owner_id": owner, "registered": True,"device_fingerprint":device_fingerprint}
 
     def expire_tasks(self, db, now=None):
         now = time.time() if now is None else now
@@ -494,12 +557,16 @@ class Coordinator:
             db.execute("UPDATE foreign_tasks SET state='expired',envelope_json='{}',result_json=NULL WHERE task_id=? AND worker_id=?",(item["task_id"],item["worker_id"]))
         return len(rows)
 
-    def handle(self, method, path, query, body, auth):
+    def handle(self, method, path, query, body, auth, source_ip="unknown"):
         with self.lock, self.connect() as db:
             self.expire_tasks(db)
             role, principal = auth if auth else (None, None)
             if method == "GET" and path == "/health":
                 return 200, {"ok": True, "service": "ventilating-ai-coordinator"}
+            if method == "GET" and path == "/v1/coordinator/public-key":
+                return 200, {"coordinator_id":self.coordinator_id,
+                              "public_key":public_pem(self.federation_key.public_key()),
+                              "fingerprint":self.federation_fingerprint}
             if method == "GET" and path == "/v1/ledger/public-key":
                 return 200, {"public_key": public_pem(self.ledger_key.public_key())}
             if path == "/v1/federation/snapshot" and method == "POST":
@@ -542,9 +609,9 @@ class Coordinator:
                 merged = local + [w for w in remote if w["worker_id"] not in ids]
                 return 200, {"workers": sorted(merged, key=lambda w: (-w["reputation"], w["worker_id"]))}
             if method == "POST" and path == "/v1/workers/register":
-                return self.register_worker(db, body)
+                return self.register_worker(db, body, source_ip)
             if method == "POST" and path == "/v1/clients/register":
-                return self.register_client(db, body)
+                return self.register_client(db, body, source_ip)
             if method == "POST" and path == "/v1/workers/heartbeat":
                 worker_id = self._id(body.get("worker_id"), "worker_id")
                 if role != "node" or principal != worker_id: raise ApiError(403, "node identity mismatch")
@@ -563,6 +630,14 @@ class Coordinator:
                 self.add_event(db, "dev_credit_grant", {"account_id": account, "amount": amount})
                 balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (account,)).fetchone()[0]
                 return 200, {"account_id": account, "balance": balance, "development_only": True}
+            if method == "GET" and path.startswith("/v1/workers/") and path.endswith("/balance"):
+                worker_id=path.split("/")[3]
+                if role not in ("node","client") or (role=="node" and principal!=worker_id): raise ApiError(403,"worker balance is available only to participants")
+                self.ensure_account(db,worker_id)
+                account=db.execute("SELECT balance FROM accounts WHERE account_id=?",(worker_id,)).fetchone()
+                worker=db.execute("SELECT reputation FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+                if not worker: raise ApiError(404,"worker is not registered")
+                return 200,{"account_id":worker_id,"balance":account[0],"reputation":worker[0]}
             if method == "GET" and path.startswith("/v1/accounts/") and path.endswith("/balance"):
                 account = path.split("/")[3]
                 if role != "client" or principal != account: raise ApiError(403, "client identity/account mismatch")
@@ -604,6 +679,18 @@ class Coordinator:
                 return 200, response
             raise ApiError(404, "route not found")
 
+    def worker_has_capacity(self, db, worker_id, reputation, now=None):
+        now=time.time() if now is None else now
+        active_local=db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')",(worker_id,)).fetchone()[0]
+        active_foreign=db.execute("SELECT COUNT(*) FROM foreign_tasks WHERE worker_id=? AND state IN ('queued','leased') AND deadline>?",(worker_id,now)).fetchone()[0]
+        concurrent_limit=1 if reputation<0.5 else 3
+        if active_local+active_foreign>=concurrent_limit:
+            return False
+        completed_local=db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status='complete' AND t.created_at>?",(worker_id,now-3600)).fetchone()[0]
+        completed_foreign=db.execute("SELECT COUNT(*) FROM foreign_tasks WHERE worker_id=? AND state='complete' AND completed_at>?",(worker_id,now-3600)).fetchone()[0]
+        hourly_limit=3 if reputation<0.5 else (10 if reputation<1.0 else 25)
+        return completed_local+completed_foreign<hourly_limit
+
     def submit_task(self, db, body):
         task_id = self._id(body.get("task_id"), "task_id")
         owner = self._id(body.get("owner_id"), "owner_id")
@@ -626,10 +713,10 @@ class Coordinator:
         now=time.time()
         candidates=[]
         for row in db.execute("SELECT worker_id,reputation FROM workers WHERE last_seen>?",(now-30,)):
-            if row["worker_id"] in envelopes: candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,"home_coord_url":self.public_url})
+            if row["worker_id"] in envelopes and self.worker_has_capacity(db,row["worker_id"],row["reputation"],now): candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,"home_coord_url":self.public_url})
         for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?",(now-45,)):
             if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}: candidates.append(dict(row))
-        if not candidates: raise ApiError(409,"no federated online workers have an envelope for this task")
+        if not candidates: raise ApiError(409,"no eligible online workers: check worker availability, envelopes, and admission capacity")
         workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')",(c["worker_id"],)).fetchone()[0] for c in candidates}
         random.shuffle(candidates); candidates.sort(key=lambda c:workloads[c["worker_id"]])
         selected=[(candidates[0],"primary")]
@@ -655,7 +742,7 @@ class Coordinator:
         dispatched_replicas=0
         for url,assignments in remote_groups.items():
             try:
-                post_json(url,"/v1/federation/dispatch",{"origin_coord_url":self.public_url,"declaration":body,"deadline":deadline,"assignments":assignments},self.federation_token,self.coordinator_id)
+                post_json(url,"/v1/federation/dispatch",{"origin_coord_url":self.public_url,"declaration":body,"deadline":deadline,"assignments":assignments},self.federation_key,self.coordinator_id)
                 dispatched_replicas+=1
             except FederationError as exc:
                 raise ApiError(503,"assigned peer unavailable; escrow transaction rolled back") from exc
@@ -803,7 +890,17 @@ class Handler(BaseHTTPRequestHandler):
             body=json.loads(raw.decode("utf-8")) if raw else {}
             if not isinstance(body,dict): raise ApiError(400,"JSON body must be an object")
             auth=self.server.coordinator.authorize(self.command,self.path,self.headers,raw)
-            status,result=self.server.coordinator.handle(self.command,parsed.path,parse_qs(parsed.query),body,auth)
+            query=parse_qs(parsed.query)
+            source_ip=self.client_address[0]
+            status,result=self.server.coordinator.handle(self.command,parsed.path,query,body,auth,source_ip)
+            if self.command=="POST" and parsed.path=="/v1/workers/claim" and not result.get("task"):
+                wait_seconds=min(20.0,max(0.0,float(body.get("wait_seconds",0))))
+                deadline=time.monotonic()+wait_seconds
+                while wait_seconds and time.monotonic()<deadline:
+                    time.sleep(min(0.5,deadline-time.monotonic()))
+                    status,result=self.server.coordinator.handle(self.command,parsed.path,query,body,auth,source_ip)
+                    if result.get("task"):
+                        break
             self._send(status,result)
         except ApiError as exc: self._send(exc.status,{"error":exc.message})
         except (ValueError,json.JSONDecodeError) as exc: self._send(400,{"error":f"invalid request: {exc}"})
@@ -828,23 +925,37 @@ def maintenance(coordinator, stop):
 
 
 def main():
-    import os
-    parser=argparse.ArgumentParser(description="VentilatingAI local/federated coordinator")
+    from . import __version__
+    parser=argparse.ArgumentParser(description=f"VentilatingAI {__version__} coordinator")
+    parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))
     parser.add_argument("--allow-dev-faucet",action="store_true"); parser.add_argument("--audit-probability",type=float,default=0.5)
     parser.add_argument("--task-timeout",type=float,default=300); parser.add_argument("--tls-cert",type=Path); parser.add_argument("--tls-key",type=Path)
     parser.add_argument("--coordinator-id",default="coord-local"); parser.add_argument("--public-url")
-    parser.add_argument("--peers-file",type=Path); parser.add_argument("--federation-token",default=os.environ.get("VAI_FEDERATION_TOKEN",""))
+    parser.add_argument("--peers-file",type=Path,help="lines: URL COORDINATOR_ID sha256:PUBLIC_KEY_FINGERPRINT")
+    parser.add_argument("--show-federation-fingerprint",action="store_true",help="create/load coordinator key and print its SHA-256 fingerprint")
     args=parser.parse_args()
     if not 0<=args.audit_probability<=1: parser.error("--audit-probability must be between 0 and 1")
     if args.task_timeout<=0: parser.error("--task-timeout must be positive")
     if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert and --tls-key must be provided together")
-    try: peers=read_seeds(args.peers_file)
+    if args.show_federation_fingerprint:
+        coordinator=Coordinator(args.db,args.data_dir,coordinator_id=args.coordinator_id)
+        print(f"{coordinator.coordinator_id} sha256:{coordinator.federation_fingerprint}")
+        return
+    try:
+        entries=read_seed_entries(args.peers_file)
+        if any(not e.coordinator_id or not e.fingerprint for e in entries):
+            parser.error("every peer entry must include URL, coordinator ID, and SHA-256 fingerprint")
+        if len({e.coordinator_id for e in entries})!=len(entries):
+            parser.error("peer coordinator IDs must be unique")
+        peers=[e.url for e in entries]
+        peer_fingerprints={e.coordinator_id:e.fingerprint for e in entries}
+        peer_ids_by_url={e.url:e.coordinator_id for e in entries}
     except (OSError,ValueError) as exc: parser.error(str(exc))
     public_url=args.public_url or f"http://127.0.0.1:{args.port}"
     coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
-                            args.coordinator_id,public_url,peers,args.federation_token)
+                            args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url)
     server=ThreadingHTTPServer((args.host,args.port),Handler); server.coordinator=coordinator
     scheme="http"
     if args.tls_cert:

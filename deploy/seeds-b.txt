@@ -1,3 +1,2 @@
-# Node B has coordinator B as its home, then polls both coordinators.
-http://coordinator-b:8788
-http://coordinator-a:8787
+# Runtime node seeds are generated into deploy/runtime/seeds-b.txt.
+# Each line format: https://coordinator.example:8787 coordinator-id sha256:<64-hex-SPKI-fingerprint>
