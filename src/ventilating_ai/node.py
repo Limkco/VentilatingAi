@@ -132,6 +132,10 @@ def main():
                                          args.long_poll_seconds)
                 except (ApiClientError,FederationError):
                     continue
+                except Exception as exc:
+                    # A task/model failure must not terminate the long-lived worker process.
+                    print(f"[{args.worker_id}] task processing failed ({type(exc).__name__}); continuing", flush=True)
+                    break
                 if worked:
                     seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)
                     break

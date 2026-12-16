@@ -266,10 +266,11 @@ class Coordinator:
                    (task_id,peer_id,owner,json.dumps(snapshot,separators=(",",":")),time.time()))
         return 200,{"ok":True,"task_id":task_id,"replicated":True}
 
-    def delete_replica(self, db, body):
+    def delete_replica(self, db, body, peer_id):
+        """Delete only the replica owned by the authenticated origin coordinator."""
         task_id=self._id(body.get("task_id"),"task_id")
-        db.execute("DELETE FROM task_replicas WHERE task_id=?",(task_id,))
-        return 200,{"ok":True,"deleted":True}
+        db.execute("DELETE FROM task_replicas WHERE task_id=? AND origin_coord_id=?",(task_id,peer_id))
+        return 200,{"ok":True,"deleted":db.execute("SELECT changes()").fetchone()[0] > 0}
 
     def accept_federated_ack(self, db, body, peer_id):
         task_id=self._id(body.get("task_id"),"task_id")
@@ -580,7 +581,7 @@ class Coordinator:
                 return self.accept_replica(db, body, principal)
             if path == "/v1/federation/replica-delete" and method == "POST":
                 if role != "federation": raise ApiError(403, "federation authentication required")
-                return self.delete_replica(db, body)
+                return self.delete_replica(db, body, principal)
             if path == "/v1/federation/ack" and method == "POST":
                 if role != "federation": raise ApiError(403, "federation authentication required")
                 return self.accept_federated_ack(db, body, principal)
@@ -957,6 +958,10 @@ def main():
     public_url=args.public_url or f"http://127.0.0.1:{args.port}"
     coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
                             args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url)
+    if coordinator.allow_dev_faucet:
+        print("\n!!! DANGER: DEVELOPMENT FAUCET ENABLED !!!\nSynthetic points can be minted. Never expose this coordinator as production. Disable with VAI_ALLOW_DEV_FAUCET=0.\n",flush=True)
+    else:
+        print("Development faucet disabled (production-safe default).",flush=True)
     server=ThreadingHTTPServer((args.host,args.port),Handler); server.coordinator=coordinator
     scheme="http"
     if args.tls_cert:

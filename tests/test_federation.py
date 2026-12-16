@@ -73,6 +73,17 @@ class FederatedCoordinatorTests(unittest.TestCase):
             thread.join(timeout=2)
         self.temp.cleanup()
 
+    def test_replica_delete_is_scoped_to_authenticated_origin(self):
+        with self.b.connect() as db:
+            db.execute("INSERT INTO task_replicas(task_id,origin_coord_id,owner_id,snapshot_json,updated_at) VALUES(?,?,?,?,?)",
+                       ("task-owned-by-a", "coord-a", "owner-a", "{}", 1.0))
+            _, denied = self.b.delete_replica(db, {"task_id": "task-owned-by-a"}, "coord-c")
+            self.assertFalse(denied["deleted"])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM task_replicas WHERE task_id='task-owned-by-a'").fetchone())
+            _, deleted = self.b.delete_replica(db, {"task_id": "task-owned-by-a"}, "coord-a")
+            self.assertTrue(deleted["deleted"])
+            self.assertIsNone(db.execute("SELECT 1 FROM task_replicas WHERE task_id='task-owned-by-a'").fetchone())
+
     def test_seed_file_is_configurable_and_deduplicated(self):
         path = self.root / "seeds.txt"
         path.write_text("# url id fingerprint\nhttp://one.invalid:8787 coord-a " + "a"*64 + "\n\nhttp://two.invalid:8788 coord-b sha256:" + "b"*64 + " # backup\nhttp://one.invalid:8787 coord-a " + "a"*64 + "\n", encoding="utf-8")

@@ -18,6 +18,8 @@
 
 ## 快速开始（Docker Compose）
 
+> **醒目安全警告：开发 faucet 会凭空生成演示点数。** `scripts/start_federation.sh` 和 `scripts/demo_federation.sh` 是本地教程/demo 例外，会默认打开 faucet；它们不是生产启动方式。生产部署必须设置 `VAI_ALLOW_DEV_FAUCET=0`。直接 Compose 的默认值为 `0`，Coordinator 无环境变量时也默认关闭，并会在启动日志明确显示状态。公网运行前必须使用 TLS；当前 Worker 执行时可见任务明文。
+
 需要 Docker Compose v2、Python 3.10+。在仓库根目录，先准备主机侧客户端环境：
 
 ```bash
@@ -105,4 +107,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
 
-关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。
+用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，安全审查与已知边界见 [`docs/security-review.md`](docs/security-review.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。

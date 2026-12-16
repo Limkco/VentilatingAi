@@ -141,7 +141,7 @@ def command_ask(args, encryption_key, signing_key, identity):
     while time.monotonic() < deadline:
         try:
             status_url, status = get_status(args, task_id, args.owner, identity)
-        except ApiClientError:
+        except (ApiClientError,FederationError):
             time.sleep(args.poll_interval)
             continue
         if status["status"] == "complete":
