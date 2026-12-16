@@ -1,0 +1,3 @@
+# Node B has coordinator B as its home, then polls both coordinators.
+http://coordinator-b:8788
+http://coordinator-a:8787

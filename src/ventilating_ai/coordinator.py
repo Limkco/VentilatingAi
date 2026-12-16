@@ -19,12 +19,46 @@ from .crypto import (
     b64, canonical_json, digest, load_ed25519_public, load_or_create_signing,
     public_pem, unb64,
 )
+from .federation import FederationError, post_json, read_seeds, verify_federation_request
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS workers (
  worker_id TEXT PRIMARY KEY, encryption_public_key TEXT NOT NULL,
  signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 1.0
+);
+CREATE TABLE IF NOT EXISTS remote_workers (
+ worker_id TEXT PRIMARY KEY, home_coord_id TEXT NOT NULL, home_coord_url TEXT NOT NULL,
+ encryption_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL,
+ reputation REAL NOT NULL DEFAULT 1.0
+);
+CREATE TABLE IF NOT EXISTS peer_summaries (
+ peer_id TEXT PRIMARY KEY, ledger_seq INTEGER NOT NULL, ledger_hash TEXT NOT NULL, seen_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_replicas (
+ task_id TEXT NOT NULL, origin_coord_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+ snapshot_json TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(task_id,origin_coord_id)
+);
+CREATE TABLE IF NOT EXISTS foreign_tasks (
+ task_id TEXT NOT NULL, worker_id TEXT NOT NULL, role TEXT NOT NULL,
+ origin_coord_id TEXT NOT NULL, origin_coord_url TEXT NOT NULL, owner_id TEXT NOT NULL,
+ client_public_key TEXT NOT NULL, client_signing_public_key TEXT NOT NULL,
+ envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+ deadline REAL NOT NULL, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0,
+ result_json TEXT, result_digest TEXT,
+ PRIMARY KEY(task_id,worker_id)
+);
+CREATE TABLE IF NOT EXISTS federation_outbox (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, destination TEXT NOT NULL, path TEXT NOT NULL,
+ payload_json TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS federation_credits (
+ task_id TEXT NOT NULL, worker_id TEXT NOT NULL, amount INTEGER NOT NULL,
+ PRIMARY KEY(task_id,worker_id)
+);
+CREATE TABLE IF NOT EXISTS federation_reputation (
+ task_id TEXT NOT NULL, worker_id TEXT NOT NULL, delta REAL NOT NULL,
+ PRIMARY KEY(task_id,worker_id)
 );
 CREATE TABLE IF NOT EXISTS clients (
  owner_id TEXT PRIMARY KEY, encryption_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL,
@@ -35,11 +69,12 @@ CREATE TABLE IF NOT EXISTS tasks (
  task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, client_public_key TEXT NOT NULL,
  client_signing_public_key TEXT NOT NULL, privacy_mode TEXT NOT NULL DEFAULT 'worker-visible',
  status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
- created_at REAL NOT NULL, deadline REAL NOT NULL, result_json TEXT, error TEXT
+ created_at REAL NOT NULL, deadline REAL NOT NULL, result_json TEXT, error TEXT,
+ declaration_json TEXT
 );
 CREATE TABLE IF NOT EXISTS task_workers (
  task_id TEXT NOT NULL, worker_id TEXT NOT NULL, role TEXT NOT NULL,
- envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_until REAL,
+ worker_coord_url TEXT NOT NULL DEFAULT '', envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_until REAL,
  attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, result_digest TEXT,
  PRIMARY KEY(task_id,worker_id), FOREIGN KEY(task_id) REFERENCES tasks(task_id)
 );
@@ -61,13 +96,20 @@ class ApiError(Exception):
 
 class Coordinator:
     def __init__(self, database: Path, data_dir: Path, allow_dev_faucet=False,
-                 audit_probability=0.5, task_timeout=300):
+                 audit_probability=0.5, task_timeout=300, coordinator_id="coord-local",
+                 public_url="http://127.0.0.1:8787", peers=None, federation_token=""):
         database.parent.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.database = database
         self.allow_dev_faucet = allow_dev_faucet
         self.audit_probability = audit_probability
         self.task_timeout = task_timeout
+        self.coordinator_id = coordinator_id
+        self.public_url = public_url.rstrip("/")
+        self.peers = [url.rstrip("/") for url in (peers or []) if url.rstrip("/") != self.public_url]
+        self.federation_token = federation_token
+        if self.peers and len(self.federation_token) < 32:
+            raise ValueError("federation token must be at least 32 characters when peers are configured")
         self.lock = threading.RLock()
         self.ledger_key = load_or_create_signing(data_dir / "ledger-key")
         with self.connect() as db:
@@ -89,6 +131,11 @@ class Coordinator:
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {declaration}")
         db.execute("UPDATE tasks SET deadline=created_at+300 WHERE deadline=0")
+        if "declaration_json" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN declaration_json TEXT")
+        task_worker_columns = {r[1] for r in db.execute("PRAGMA table_info(task_workers)")}
+        if "worker_coord_url" not in task_worker_columns:
+            db.execute("ALTER TABLE task_workers ADD COLUMN worker_coord_url TEXT NOT NULL DEFAULT ''")
 
     def add_event(self, db, event_type, payload):
         previous = db.execute("SELECT event_hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
@@ -105,6 +152,231 @@ class Coordinator:
     def ensure_account(db, account_id):
         db.execute("INSERT OR IGNORE INTO accounts(account_id,balance) VALUES(?,0)", (account_id,))
 
+    def local_snapshot(self, db):
+        workers = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen FROM workers WHERE last_seen>?", (time.time()-30,))]
+        ledger = db.execute("SELECT seq,event_hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
+        return {"coordinator_id": self.coordinator_id, "coordinator_url": self.public_url,
+                "workers": workers, "ledger_seq": ledger["seq"] if ledger else 0,
+                "ledger_hash": ledger["event_hash"] if ledger else "0" * 64}
+
+    def sync_snapshot(self):
+        with self.lock, self.connect() as db:
+            snapshot = self.local_snapshot(db)
+        succeeded = 0
+        for url in self.peers:
+            try:
+                _, ack = post_json(url, "/v1/federation/snapshot", snapshot,
+                                   self.federation_token, self.coordinator_id)
+                if ack.get("ok"):
+                    succeeded += 1
+            except FederationError:
+                continue
+        return succeeded
+
+    def accept_snapshot(self, db, body, peer_id):
+        coordinator_id = self._id(body.get("coordinator_id"), "coordinator_id")
+        coordinator_url = body.get("coordinator_url")
+        if coordinator_id != peer_id or not isinstance(coordinator_url, str):
+            raise ApiError(400, "federation identity mismatch")
+        if coordinator_url.rstrip("/") == self.public_url:
+            raise ApiError(400, "peer snapshot points back to this coordinator")
+        workers = body.get("workers", [])
+        if not isinstance(workers, list) or len(workers) > 10000:
+            raise ApiError(400, "invalid worker snapshot")
+        for item in workers:
+            worker_id = self._id(item.get("worker_id"), "worker_id")
+            enc, signing = item.get("encryption_public_key", ""), item.get("signing_public_key", "")
+            try:
+                from .crypto import load_rsa_public
+                load_rsa_public(enc); load_ed25519_public(signing)
+            except Exception as exc:
+                raise ApiError(400, "invalid public key in peer snapshot") from exc
+            local = db.execute("SELECT encryption_public_key,signing_public_key,last_seen FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+            if local:
+                if local["encryption_public_key"] != enc or local["signing_public_key"] != signing:
+                    raise ApiError(409, "worker ID collision across coordinators")
+                if local["last_seen"] > time.time()-30:
+                    continue
+            reputation = float(item.get("reputation", 1.0))
+            db.execute("INSERT INTO remote_workers(worker_id,home_coord_id,home_coord_url,encryption_public_key,signing_public_key,last_seen,reputation) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET home_coord_id=excluded.home_coord_id,home_coord_url=excluded.home_coord_url,encryption_public_key=excluded.encryption_public_key,signing_public_key=excluded.signing_public_key,last_seen=excluded.last_seen,reputation=excluded.reputation",
+                       (worker_id, coordinator_id, coordinator_url.rstrip("/"), enc, signing, time.time(), reputation))
+        ledger_seq = body.get("ledger_seq", 0); ledger_hash = body.get("ledger_hash", "0" * 64)
+        if not isinstance(ledger_seq, int) or not isinstance(ledger_hash, str):
+            raise ApiError(400, "invalid peer ledger summary")
+        db.execute("INSERT INTO peer_summaries(peer_id,ledger_seq,ledger_hash,seen_at) VALUES(?,?,?,?) ON CONFLICT(peer_id) DO UPDATE SET ledger_seq=excluded.ledger_seq,ledger_hash=excluded.ledger_hash,seen_at=excluded.seen_at",
+                   (coordinator_id, ledger_seq, ledger_hash, time.time()))
+        return 200, {"ok": True, "coordinator_id": self.coordinator_id,
+                     "workers_received": len(workers), "ledger_seq": ledger_seq}
+
+    def _verify_federated_declaration(self, declaration):
+        owner = self._id(declaration.get("owner_id"), "owner_id")
+        signing = declaration.get("client_signing_public_key", "")
+        fields = {k: declaration[k] for k in ("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")}
+        try:
+            load_ed25519_public(signing).verify(unb64(declaration.get("signature", "")), canonical_json(fields))
+        except Exception as exc:
+            raise ApiError(401, "invalid client task declaration from peer") from exc
+        return owner, signing
+
+    def accept_replica(self, db, body, peer_id):
+        declaration = body.get("declaration")
+        if not isinstance(declaration, dict): raise ApiError(400, "missing signed task declaration")
+        snapshot = body.get("snapshot")
+        if not isinstance(snapshot, dict): raise ApiError(400, "missing task snapshot")
+        task_id = self._id(declaration.get("task_id"), "task_id")
+        owner = self._id(declaration.get("owner_id"), "owner_id")
+        if declaration.get("terminal_sanitized") is True:
+            if snapshot.get("status") not in ("complete", "rejected", "expired") or declaration.get("envelopes") != {}:
+                raise ApiError(400,"malformed sanitized terminal replica")
+            prior=db.execute("SELECT owner_id FROM task_replicas WHERE task_id=? AND origin_coord_id=?",(task_id,peer_id)).fetchone()
+            existing=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
+            if not prior or prior["owner_id"]!=owner or not existing or existing["encryption_public_key"]!=declaration.get("client_public_key") or existing["signing_public_key"]!=declaration.get("client_signing_public_key"):
+                raise ApiError(401,"sanitized replica lacks a previously verified declaration")
+            signing=declaration["client_signing_public_key"]
+        else:
+            verified_owner,signing=self._verify_federated_declaration(declaration)
+            if verified_owner!=owner: raise ApiError(401,"replica owner mismatch")
+        existing=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
+        if existing and (existing["encryption_public_key"]!=declaration["client_public_key"] or existing["signing_public_key"]!=signing):
+            raise ApiError(409,"client identity key collision in replica")
+        db.execute("INSERT OR IGNORE INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?)",
+                   (owner,declaration["client_public_key"],signing,time.time()))
+        self.ensure_account(db, owner)
+        db.execute("INSERT INTO task_replicas(task_id,origin_coord_id,owner_id,snapshot_json,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id,origin_coord_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,updated_at=excluded.updated_at",
+                   (task_id,peer_id,owner,json.dumps(snapshot,separators=(",",":")),time.time()))
+        return 200,{"ok":True,"task_id":task_id,"replicated":True}
+
+    def delete_replica(self, db, body):
+        task_id=self._id(body.get("task_id"),"task_id")
+        db.execute("DELETE FROM task_replicas WHERE task_id=?",(task_id,))
+        return 200,{"ok":True,"deleted":True}
+
+    def accept_federated_ack(self, db, body, peer_id):
+        task_id=self._id(body.get("task_id"),"task_id")
+        owner=self._id(body.get("owner_id"),"owner_id")
+        row=db.execute("SELECT owner_id,status FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        if not row or row["owner_id"]!=owner or row["status"]!="complete":
+            raise ApiError(404,"completed task not found for federated acknowledgement")
+        db.execute("UPDATE tasks SET result_json=NULL WHERE task_id=?",(task_id,))
+        db.execute("DELETE FROM task_replicas WHERE task_id=?",(task_id,))
+        for url in self.peers:
+            self.enqueue_federation(db,url,"/v1/federation/replica-delete",{"task_id":task_id})
+        self.add_event(db,"federated_result_acknowledged",{"task_id":task_id,"owner_id":owner,"peer_id":peer_id})
+        return 200,{"ok":True,"deleted":True}
+
+    def accept_dispatch(self, db, body, peer_id):
+        declaration=body.get("declaration")
+        if not isinstance(declaration,dict): raise ApiError(400,"missing signed task declaration")
+        owner,signing=self._verify_federated_declaration(declaration)
+        if declaration.get("privacy_mode")!="worker-visible": raise ApiError(422,"unsupported privacy mode in federation dispatch")
+        task_id=self._id(declaration.get("task_id"),"task_id")
+        origin_url=body.get("origin_coord_url")
+        deadline=body.get("deadline")
+        assignments=body.get("assignments")
+        if not isinstance(origin_url,str) or not isinstance(deadline,(int,float)) or not isinstance(assignments,list) or not assignments:
+            raise ApiError(400,"malformed federated dispatch")
+        existing_client=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
+        if existing_client and (existing_client["encryption_public_key"]!=declaration["client_public_key"] or existing_client["signing_public_key"]!=signing):
+            raise ApiError(409,"client identity key collision in federation")
+        db.execute("INSERT OR IGNORE INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?)",
+                   (owner,declaration["client_public_key"],signing,time.time()))
+        for item in assignments:
+            worker_id=self._id(item.get("worker_id"),"worker_id")
+            if not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+                raise ApiError(404,"dispatch names a worker not hosted by this coordinator")
+            if declaration.get("envelopes",{}).get(worker_id)!=item.get("envelope"):
+                raise ApiError(400,"dispatch envelope is not covered by owner signature")
+            db.execute("INSERT OR IGNORE INTO foreign_tasks(task_id,worker_id,role,origin_coord_id,origin_coord_url,owner_id,client_public_key,client_signing_public_key,envelope_json,deadline) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (task_id,worker_id,item["role"],peer_id,origin_url,owner,declaration["client_public_key"],signing,json.dumps(item["envelope"],separators=(",",":")),deadline))
+        return 200,{"ok":True,"task_id":task_id,"assigned":len(assignments)}
+
+    def accept_federated_result(self, db, body, peer_id):
+        result=body.get("result")
+        if not isinstance(result,dict): raise ApiError(400,"missing signed worker result")
+        row=db.execute("SELECT home_coord_id FROM remote_workers WHERE worker_id=?",(result.get("worker_id"),)).fetchone()
+        if not row or row["home_coord_id"]!=peer_id: raise ApiError(403,"result did not arrive from worker home coordinator")
+        try:
+            code,payload=self.submit_result(db,result["task_id"],result)
+        except ApiError as exc:
+            if exc.status==409: return 200,{"ok":True,"duplicate":True}
+            raise
+        return code,{"ok":True,"result":payload}
+
+    def accept_federated_credit(self, db, body, peer_id):
+        task_id=self._id(body.get("task_id"),"task_id")
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        amount=body.get("amount")
+        if amount!=1 or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+            raise ApiError(400,"invalid remote worker credit")
+        try: db.execute("INSERT INTO federation_credits(task_id,worker_id,amount) VALUES(?,?,?)",(task_id,worker_id,amount))
+        except sqlite3.IntegrityError: return 200,{"ok":True,"duplicate":True}
+        self.ensure_account(db,worker_id)
+        db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(amount,worker_id))
+        self.add_event(db,"federated_worker_credit",{"task_id":task_id,"worker_id":worker_id,"amount":amount,"origin":peer_id})
+        return 200,{"ok":True,"credited":amount}
+
+    def accept_federated_reputation(self, db, body, peer_id):
+        task_id=self._id(body.get("task_id"),"task_id")
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        delta=body.get("delta")
+        if delta not in (-0.15,0.02) or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+            raise ApiError(400,"invalid federated reputation update")
+        try: db.execute("INSERT INTO federation_reputation(task_id,worker_id,delta) VALUES(?,?,?)",(task_id,worker_id,delta))
+        except sqlite3.IntegrityError: return 200,{"ok":True,"duplicate":True}
+        db.execute("UPDATE workers SET reputation=MIN(5.0,MAX(0.0,reputation+?)) WHERE worker_id=?",(delta,worker_id))
+        self.add_event(db,"federated_reputation_update",{"task_id":task_id,"worker_id":worker_id,"delta":delta,"origin":peer_id})
+        return 200,{"ok":True,"reputation_updated":True}
+
+    def enqueue_federation(self, db, destination, path, payload):
+        db.execute("INSERT INTO federation_outbox(destination,path,payload_json,created_at) VALUES(?,?,?,?)",
+                   (destination,path,json.dumps(payload,separators=(",",":")),time.time()))
+
+    def deliver_outbox(self):
+        with self.lock, self.connect() as db:
+            rows = [dict(r) for r in db.execute("SELECT * FROM federation_outbox ORDER BY id LIMIT 50")]
+        for row in rows:
+            try:
+                payload=json.loads(row["payload_json"])
+                post_json(row["destination"],row["path"],payload,
+                          self.federation_token,self.coordinator_id,timeout=2.0)
+                with self.lock, self.connect() as db:
+                    if row["path"]=="/v1/federation/result":
+                        result=payload.get("result",{})
+                        db.execute("UPDATE foreign_tasks SET state='complete',envelope_json='{}',result_json=NULL WHERE task_id=? AND worker_id=?",
+                                   (result.get("task_id"),result.get("worker_id")))
+                    db.execute("DELETE FROM federation_outbox WHERE id=?",(row["id"],))
+            except FederationError:
+                with self.lock, self.connect() as db:
+                    db.execute("UPDATE federation_outbox SET attempts=attempts+1 WHERE id=?",(row["id"],))
+
+    def replicate_task(self, db, task_id, declaration=None):
+        if not self.peers: return 0
+        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        if not task: return
+        assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,envelope_json,result_digest FROM task_workers WHERE task_id=?",(task_id,))]
+        if declaration is None:
+            # Task declaration remains stored in local encrypted task fields only until ACK;
+            # callers that need replication pass the original signed declaration.
+            return
+        snapshot={"task_id":task_id,"owner_id":task["owner_id"],"origin_coord_url":self.public_url,"status":task["status"],"escrow":task["escrow"],
+                  "audit_required":bool(task["audit_required"]),"deadline":task["deadline"],"assignments":assignments,
+                  "result":json.loads(task["result_json"]) if task["result_json"] else None,"error":task["error"]}
+        replica_declaration=declaration
+        if task["status"] in ("complete","rejected","expired"):
+            replica_declaration={**declaration,"envelopes":{},"terminal_sanitized":True}
+        return self.broadcast_replica(db,{"declaration":replica_declaration,"snapshot":snapshot})
+
+    def broadcast_replica(self, db, payload):
+        if not self.peers: return 0
+        delivered=0
+        for url in self.peers:
+            try:
+                post_json(url,"/v1/federation/replica",payload,self.federation_token,self.coordinator_id)
+                delivered+=1
+            except FederationError:
+                self.enqueue_federation(db,url,"/v1/federation/replica",payload)
+        return delivered
+
     @staticmethod
     def _id(value, field):
         if not isinstance(value, str) or not value or len(value) > 128 or any(ord(c) < 33 for c in value):
@@ -117,6 +389,23 @@ class Coordinator:
         if (method == "GET" and path in ("/health", "/v1/ledger/public-key")) or path in (
                 "/v1/workers/register", "/v1/clients/register"):
             return None
+        if path.startswith("/v1/federation/"):
+            if not self.federation_token:
+                raise ApiError(503, "coordinator federation is not configured")
+            peer_id = headers.get("X-VAI-Federation-ID", "")
+            try:
+                _, nonce = verify_federation_request(self.federation_token, method, target, headers, raw_body)
+            except FederationError as exc:
+                raise ApiError(401, str(exc)) from exc
+            if not peer_id or peer_id == self.coordinator_id:
+                raise ApiError(401, "invalid federation peer identity")
+            with self.lock, self.connect() as db:
+                try:
+                    db.execute("INSERT INTO auth_nonces(role,key_id,nonce,seen_at) VALUES('federation',?,?,?)",
+                               (peer_id, nonce, time.time()))
+                except sqlite3.IntegrityError as exc:
+                    raise ApiError(401, "federation request nonce was already used") from exc
+            return "federation", peer_id
         role = headers.get("X-VAI-Role", "")
         key_id = headers.get("X-VAI-Key-Id", "")
         timestamp = headers.get("X-VAI-Timestamp", "")
@@ -194,10 +483,15 @@ class Coordinator:
         now = time.time() if now is None else now
         rows = db.execute("SELECT task_id,owner_id,escrow FROM tasks WHERE status IN ('pending','running') AND deadline<=?", (now,)).fetchall()
         for row in rows:
-            db.execute("UPDATE tasks SET status='expired',error='task deadline elapsed',result_json=NULL WHERE task_id=?", (row["task_id"],))
+            db.execute("UPDATE tasks SET status='expired',error='task deadline elapsed',result_json=NULL,declaration_json=NULL WHERE task_id=?", (row["task_id"],))
             db.execute("UPDATE task_workers SET state='expired',envelope_json='{}',result_json=NULL,lease_until=NULL WHERE task_id=?", (row["task_id"],))
             db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?", (row["escrow"], row["owner_id"]))
             self.add_event(db, "task_timeout_refund", {"task_id": row["task_id"], "owner_id": row["owner_id"], "amount": row["escrow"]})
+            for url in self.peers:
+                self.enqueue_federation(db,url,"/v1/federation/replica-delete",{"task_id":row["task_id"]})
+        expired_foreign=db.execute("SELECT task_id,worker_id FROM foreign_tasks WHERE deadline<=? AND state IN ('queued','leased')",(now,)).fetchall()
+        for item in expired_foreign:
+            db.execute("UPDATE foreign_tasks SET state='expired',envelope_json='{}',result_json=NULL WHERE task_id=? AND worker_id=?",(item["task_id"],item["worker_id"]))
         return len(rows)
 
     def handle(self, method, path, query, body, auth):
@@ -208,14 +502,45 @@ class Coordinator:
                 return 200, {"ok": True, "service": "ventilating-ai-coordinator"}
             if method == "GET" and path == "/v1/ledger/public-key":
                 return 200, {"public_key": public_pem(self.ledger_key.public_key())}
+            if path == "/v1/federation/snapshot" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_snapshot(db, body, principal)
+            if path == "/v1/federation/dispatch" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_dispatch(db, body, principal)
+            if path == "/v1/federation/replica" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_replica(db, body, principal)
+            if path == "/v1/federation/replica-delete" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.delete_replica(db, body)
+            if path == "/v1/federation/ack" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_federated_ack(db, body, principal)
+            if path == "/v1/federation/result" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_federated_result(db, body, principal)
+            if path == "/v1/federation/credit" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_federated_credit(db, body, principal)
+            if path == "/v1/federation/reputation" and method == "POST":
+                if role != "federation": raise ApiError(403, "federation authentication required")
+                return self.accept_federated_reputation(db, body, principal)
             if method == "GET" and path == "/v1/ledger":
                 after = int((query.get("after") or ["0"])[0])
                 rows = db.execute("SELECT seq,event_json,signature,event_hash FROM ledger WHERE seq>? ORDER BY seq LIMIT 500", (after,)).fetchall()
                 return 200, {"events": [dict(r) for r in rows]}
             if method == "GET" and path == "/v1/workers":
                 if role != "client": raise ApiError(403, "client signature required")
-                rows = db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen FROM workers WHERE last_seen>? ORDER BY reputation DESC,worker_id", (time.time()-30,)).fetchall()
-                return 200, {"workers": [dict(r) for r in rows]}
+                now = time.time()
+                local = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen FROM workers WHERE last_seen>?", (now-30,))]
+                for item in local:
+                    item["home_coord_id"] = self.coordinator_id
+                    item["home_coord_url"] = self.public_url
+                remote = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?", (now-45,))]
+                ids = {w["worker_id"] for w in local}
+                merged = local + [w for w in remote if w["worker_id"] not in ids]
+                return 200, {"workers": sorted(merged, key=lambda w: (-w["reputation"], w["worker_id"]))}
             if method == "POST" and path == "/v1/workers/register":
                 return self.register_worker(db, body)
             if method == "POST" and path == "/v1/clients/register":
@@ -254,6 +579,8 @@ class Coordinator:
                 if role != "node": raise ApiError(403, "node signature required")
                 task_id = path.split("/")[3]
                 if body.get("worker_id") != principal: raise ApiError(403, "result signer does not match authenticated node")
+                foreign = db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=?", (task_id, principal)).fetchone()
+                if foreign: return self.submit_foreign_result(db, task_id, body)
                 return self.submit_result(db, task_id, body)
             if method == "POST" and path.startswith("/v1/tasks/") and path.endswith("/ack"):
                 if role != "client": raise ApiError(403, "client signature required")
@@ -263,9 +590,15 @@ class Coordinator:
                 task_id = path.split("/")[3]
                 owner = (query.get("owner") or [""])[0]
                 row = db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-                if not row: raise ApiError(404, "task not found")
+                if not row:
+                    replica=db.execute("SELECT owner_id,snapshot_json FROM task_replicas WHERE task_id=? ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
+                    if not replica or replica["owner_id"]!=owner or owner!=principal: raise ApiError(404,"task or replica not found")
+                    snap=json.loads(replica["snapshot_json"])
+                    response={"task_id":task_id,"status":snap.get("status","replica_pending"),"audit_required":snap.get("audit_required",False),"escrow":snap.get("escrow",0),"assignments":snap.get("assignments",[]),"error":snap.get("error"),"replica":True}
+                    if snap.get("result"): response["result"]=snap["result"]
+                    return 200,response
                 if owner != row["owner_id"] or owner != principal: raise ApiError(403, "owner mismatch")
-                assignments = db.execute("SELECT worker_id,role,state,attempts,result_digest FROM task_workers WHERE task_id=? ORDER BY role", (task_id,)).fetchall()
+                assignments = db.execute("SELECT worker_id,role,state,attempts,result_digest,worker_coord_url FROM task_workers WHERE task_id=? ORDER BY role", (task_id,)).fetchall()
                 response = {"task_id":task_id,"status":row["status"],"audit_required":bool(row["audit_required"]),"escrow":row["escrow"],"assignments":[dict(a) for a in assignments],"error":row["error"]}
                 if row["result_json"]: response["result"] = json.loads(row["result_json"])
                 return 200, response
@@ -290,82 +623,166 @@ class Coordinator:
         except Exception as exc:
             raise ApiError(401, "invalid signed task declaration") from exc
         if db.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone(): raise ApiError(409, "task_id already exists")
-        candidates = db.execute("SELECT worker_id FROM workers WHERE last_seen>?", (time.time()-30,)).fetchall()
-        eligible = [r[0] for r in candidates if r[0] in envelopes]
-        if not eligible: raise ApiError(409, "no online workers have an envelope for this task")
-        workloads = {wid: db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')", (wid,)).fetchone()[0] for wid in eligible}
-        random.shuffle(eligible)
-        eligible.sort(key=lambda wid: workloads[wid])
-        primary = eligible[0]
-        audit = len(eligible)>1 and random.random()<self.audit_probability
-        selected = [(primary,"primary")]
-        if audit: selected.append((next(w for w in eligible if w!=primary),"auditor"))
-        fee = len(selected)
-        self.ensure_account(db, owner)
-        balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (owner,)).fetchone()[0]
-        if balance < fee: raise ApiError(402, f"insufficient points: need {fee}, have {balance}")
-        if any(not isinstance(envelopes.get(wid),dict) for wid,_ in selected): raise ApiError(400,"missing assigned worker envelope")
-        now=time.time(); deadline=now+self.task_timeout
+        now=time.time()
+        candidates=[]
+        for row in db.execute("SELECT worker_id,reputation FROM workers WHERE last_seen>?",(now-30,)):
+            if row["worker_id"] in envelopes: candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,"home_coord_url":self.public_url})
+        for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?",(now-45,)):
+            if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}: candidates.append(dict(row))
+        if not candidates: raise ApiError(409,"no federated online workers have an envelope for this task")
+        workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')",(c["worker_id"],)).fetchone()[0] for c in candidates}
+        random.shuffle(candidates); candidates.sort(key=lambda c:workloads[c["worker_id"]])
+        selected=[(candidates[0],"primary")]
+        audit=len(candidates)>1 and random.random()<self.audit_probability
+        if audit: selected.append((next((c for c in candidates if c["worker_id"]!=candidates[0]["worker_id"]),None),"auditor"))
+        fee=len(selected)
+        self.ensure_account(db,owner)
+        balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(owner,)).fetchone()[0]
+        if balance<fee: raise ApiError(402,f"insufficient points: need {fee}, have {balance}")
+        if any(not isinstance(envelopes.get(c["worker_id"]),dict) for c,_ in selected): raise ApiError(400,"missing assigned worker envelope")
+        deadline=now+self.task_timeout
         db.execute("UPDATE accounts SET balance=balance-? WHERE account_id=?",(fee,owner))
-        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,privacy_mode,status,escrow,audit_required,created_at,deadline) VALUES(?,?,?,?,?,'pending',?,?,?,?)",
-                   (task_id,owner,client_key,client_signing_key,privacy_mode,fee,int(audit),now,deadline))
-        for wid,role_name in selected:
-            db.execute("INSERT INTO task_workers(task_id,worker_id,role,envelope_json) VALUES(?,?,?,?)",(task_id,wid,role_name,json.dumps(envelopes[wid],separators=(",",":"))))
-        self.add_event(db,"task_escrowed",{"task_id":task_id,"owner_id":owner,"amount":fee,"workers":[w for w,_ in selected],"audit":audit,"deadline":deadline})
-        return 201,{"task_id":task_id,"status":"pending","fee":fee,"audit_required":audit,"assigned_workers":[w for w,_ in selected],"deadline":deadline}
+        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,privacy_mode,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,'pending',?,?,?,?,?)",
+                   (task_id,owner,client_key,client_signing_key,privacy_mode,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
+        for candidate,role_name in selected:
+            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json) VALUES(?,?,?,?,?)",
+                       (task_id,candidate["worker_id"],role_name,candidate["home_coord_url"],json.dumps(envelopes[candidate["worker_id"]],separators=(",",":"))))
+        self.add_event(db,"task_escrowed",{"task_id":task_id,"owner_id":owner,"amount":fee,"workers":[c["worker_id"] for c,_ in selected],"audit":audit,"deadline":deadline})
+        remote_groups={}
+        for candidate,role_name in selected:
+            if candidate["home_coord_url"].rstrip("/")==self.public_url: continue
+            remote_groups.setdefault(candidate["home_coord_url"].rstrip("/"),[]).append({"worker_id":candidate["worker_id"],"role":role_name,"envelope":envelopes[candidate["worker_id"]]})
+        dispatched_replicas=0
+        for url,assignments in remote_groups.items():
+            try:
+                post_json(url,"/v1/federation/dispatch",{"origin_coord_url":self.public_url,"declaration":body,"deadline":deadline,"assignments":assignments},self.federation_token,self.coordinator_id)
+                dispatched_replicas+=1
+            except FederationError as exc:
+                raise ApiError(503,"assigned peer unavailable; escrow transaction rolled back") from exc
+        replicas=self.replicate_task(db,task_id,body)
+        if self.peers and replicas+dispatched_replicas<1:
+            raise ApiError(503,"no peer acknowledged durable task replica; escrow transaction rolled back")
+        return 201,{"task_id":task_id,"status":"pending","fee":fee,"audit_required":audit,"assigned_workers":[c["worker_id"] for c,_ in selected],"assigned_coordinators":[c["home_coord_id"] for c,_ in selected],"deadline":deadline}
 
     def claim_task(self, db, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
         worker=db.execute("SELECT worker_id FROM workers WHERE worker_id=? AND last_seen>?",(worker_id,time.time()-30)).fetchone()
         if not worker: raise ApiError(403,"worker is not registered or heartbeat expired")
         row=db.execute("SELECT tw.task_id,tw.role,tw.envelope_json,t.client_public_key FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running') AND (tw.state='queued' OR (tw.state='leased' AND tw.lease_until<?)) ORDER BY t.created_at LIMIT 1",(worker_id,time.time())).fetchone()
-        if not row: return 200,{"task":None}
-        db.execute("UPDATE task_workers SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,row["task_id"],worker_id))
-        db.execute("UPDATE tasks SET status='running' WHERE task_id=? AND status='pending'",(row["task_id"],))
-        return 200,{"task":{"task_id":row["task_id"],"worker_id":worker_id,"role":row["role"],"envelope":json.loads(row["envelope_json"]),"client_public_key":row["client_public_key"]}}
+        if row:
+            db.execute("UPDATE task_workers SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,row["task_id"],worker_id))
+            db.execute("UPDATE tasks SET status='running' WHERE task_id=? AND status='pending'",(row["task_id"],))
+            return 200,{"task":{"task_id":row["task_id"],"worker_id":worker_id,"role":row["role"],"envelope":json.loads(row["envelope_json"]),"client_public_key":row["client_public_key"]}}
+        foreign = db.execute("SELECT task_id,role,envelope_json,client_public_key,deadline FROM foreign_tasks WHERE worker_id=? AND state IN ('queued','leased') AND deadline>? AND (state='queued' OR lease_until<?) ORDER BY rowid LIMIT 1",(worker_id,time.time(),time.time())).fetchone()
+        if not foreign: return 200,{"task":None}
+        db.execute("UPDATE foreign_tasks SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,foreign["task_id"],worker_id))
+        return 200,{"task":{"task_id":foreign["task_id"],"worker_id":worker_id,"role":foreign["role"],"envelope":json.loads(foreign["envelope_json"]),"client_public_key":foreign["client_public_key"]}}
 
-    def submit_result(self, db, task_id, body):
+    def submit_foreign_result(self, db, task_id, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
-        row=db.execute("SELECT tw.role,tw.state,t.status,t.owner_id,t.audit_required,t.escrow FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
-        if not row: raise ApiError(403,"worker is not assigned to this task")
-        if row["status"] not in ("pending","running") or row["state"]=="submitted": raise ApiError(409,"task result is no longer acceptable")
+        row=db.execute("SELECT * FROM foreign_tasks WHERE task_id=? AND worker_id=?",(task_id,worker_id)).fetchone()
+        if not row: raise ApiError(403,"foreign worker assignment not found")
+        if row["state"]=="submitted" or row["state"]=="complete": raise ApiError(409,"foreign result already submitted")
+        if row["deadline"]<=time.time(): raise ApiError(410,"federated task deadline elapsed")
         result_digest=body.get("result_digest",""); package=body.get("encrypted_result"); signature=body.get("signature","")
         if not isinstance(result_digest,str) or len(result_digest)!=64 or not isinstance(package,dict): raise ApiError(400,"malformed result")
         worker=db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
         fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
         try: load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
         except Exception as exc: raise ApiError(401,"invalid worker result signature") from exc
+        record={**fields,"signature":signature}
+        db.execute("UPDATE foreign_tasks SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",
+                   (json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
+        self.enqueue_federation(db,row["origin_coord_url"],"/v1/federation/result",
+                                {"result":record,"origin_coord_id":row["origin_coord_id"]})
+        self.add_event(db,"federated_result_queued",{"task_id":task_id,"worker_id":worker_id,"origin":row["origin_coord_id"]})
+        return 202,{"task_id":task_id,"status":"forward_pending"}
+
+    def award_worker(self, db, task_id, worker_id, coord_url):
+        if coord_url and coord_url.rstrip("/") != self.public_url:
+            self.enqueue_federation(db,coord_url,"/v1/federation/credit",{"task_id":task_id,"worker_id":worker_id,"amount":1,"origin_coord_id":self.coordinator_id})
+        else:
+            self.ensure_account(db,worker_id)
+            db.execute("UPDATE accounts SET balance=balance+1 WHERE account_id=?",(worker_id,))
+
+    def adjust_reputation(self, db, worker_id, delta, task_id):
+        local = db.execute("SELECT 1 FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if local:
+            if delta < 0:
+                db.execute("UPDATE workers SET reputation=MAX(0.0,reputation+?) WHERE worker_id=?", (delta,worker_id))
+            else:
+                db.execute("UPDATE workers SET reputation=MIN(5.0,reputation+?) WHERE worker_id=?", (delta,worker_id))
+        else:
+            remote=db.execute("SELECT home_coord_url FROM remote_workers WHERE worker_id=?",(worker_id,)).fetchone()
+            if remote:
+                db.execute("UPDATE remote_workers SET reputation=MIN(5.0,MAX(0.0,reputation+?)) WHERE worker_id=?", (delta,worker_id))
+                self.enqueue_federation(db,remote["home_coord_url"],"/v1/federation/reputation",
+                                        {"task_id":task_id,"worker_id":worker_id,"delta":delta,"origin_coord_id":self.coordinator_id})
+
+    def submit_result(self, db, task_id, body):
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
+        if not row: raise ApiError(403,"worker is not assigned to this task")
+        if row["status"] not in ("pending","running") or row["state"]=="submitted": raise ApiError(409,"task result is no longer acceptable")
+        result_digest=body.get("result_digest",""); package=body.get("encrypted_result"); signature=body.get("signature","")
+        if not isinstance(result_digest,str) or len(result_digest)!=64 or not isinstance(package,dict): raise ApiError(400,"malformed result")
+        worker=db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+        if not worker: worker=db.execute("SELECT signing_public_key FROM remote_workers WHERE worker_id=?",(worker_id,)).fetchone()
+        if not worker: raise ApiError(401,"worker signing key is not known to this coordinator")
+        fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
+        try: load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
+        except Exception as exc: raise ApiError(401,"invalid worker result signature") from exc
         if set(package)!={"nonce","ciphertext","wrapped_key"}: raise ApiError(400,"malformed encrypted result envelope")
         record={**fields,"signature":signature}
         db.execute("UPDATE task_workers SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",(json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
-        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest FROM task_workers WHERE task_id=?",(task_id,)).fetchall()
+        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url FROM task_workers WHERE task_id=?",(task_id,)).fetchall()
+        declaration=json.loads(row["declaration_json"]) if row["declaration_json"] else None
         if row["audit_required"]:
-            if any(a["state"]!="submitted" for a in assignments): return 202,{"task_id":task_id,"status":"running","message":"waiting for audit result"}
+            if any(a["state"]!="submitted" for a in assignments):
+                self.replicate_task(db,task_id,declaration)
+                return 202,{"task_id":task_id,"status":"running","message":"waiting for audit result"}
             if len({a["result_digest"] for a in assignments})!=1:
                 db.execute("UPDATE tasks SET status='rejected',error='independent result digests differ' WHERE task_id=?",(task_id,))
                 db.execute("UPDATE task_workers SET state='rejected',envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
                 db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(row["escrow"],row["owner_id"]))
-                for a in assignments: db.execute("UPDATE workers SET reputation=MAX(0.0,reputation-0.15) WHERE worker_id=?",(a["worker_id"],))
+                for a in assignments: self.adjust_reputation(db,a["worker_id"],-0.15,task_id)
                 self.add_event(db,"task_rejected",{"task_id":task_id,"reason":"audit_digest_mismatch","refunded":row["escrow"]})
+                self.replicate_task(db,task_id,declaration)
+                for url in self.peers:
+                    self.enqueue_federation(db,url,"/v1/federation/replica-delete",{"task_id":task_id})
+                db.execute("UPDATE tasks SET declaration_json=NULL WHERE task_id=?",(task_id,))
                 return 200,{"task_id":task_id,"status":"rejected","refunded":row["escrow"]}
             for a in assignments:
-                db.execute("UPDATE workers SET reputation=MIN(5.0,reputation+0.02) WHERE worker_id=?",(a["worker_id"],))
-                db.execute("UPDATE accounts SET balance=balance+1 WHERE account_id=?",(a["worker_id"],))
+                self.adjust_reputation(db,a["worker_id"],0.02,task_id)
+                self.award_worker(db,task_id,a["worker_id"],a["worker_coord_url"])
         else:
-            db.execute("UPDATE workers SET reputation=MIN(5.0,reputation+0.02) WHERE worker_id=?",(worker_id,))
-            db.execute("UPDATE accounts SET balance=balance+1 WHERE account_id=?",(worker_id,))
+            self.adjust_reputation(db,worker_id,0.02,task_id)
+            self.award_worker(db,task_id,worker_id,row["worker_coord_url"])
         primary=next(a for a in assignments if a["role"]=="primary")
         db.execute("UPDATE tasks SET status='complete',result_json=? WHERE task_id=?",(primary["result_json"],task_id))
         db.execute("UPDATE task_workers SET envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
         self.add_event(db,"task_settled",{"task_id":task_id,"workers":[a["worker_id"] for a in assignments],"amount":row["escrow"]})
+        self.replicate_task(db,task_id,declaration)
+        db.execute("UPDATE tasks SET declaration_json=NULL WHERE task_id=?",(task_id,))
         return 200,{"task_id":task_id,"status":"complete","settled":row["escrow"]}
 
     def ack_result(self, db, task_id, body, principal):
         row=db.execute("SELECT owner_id,status FROM tasks WHERE task_id=?",(task_id,)).fetchone()
-        if not row: raise ApiError(404,"task not found")
+        if not row:
+            replica=db.execute("SELECT owner_id,origin_coord_id,snapshot_json FROM task_replicas WHERE task_id=? LIMIT 1",(task_id,)).fetchone()
+            if not replica or replica["owner_id"]!=principal or body.get("owner_id")!=principal: raise ApiError(404,"task replica not found")
+            snapshot=json.loads(replica["snapshot_json"])
+            origin_url=snapshot.get("origin_coord_url")
+            if origin_url:
+                self.enqueue_federation(db,origin_url,"/v1/federation/ack",{"task_id":task_id,"owner_id":principal})
+            db.execute("DELETE FROM task_replicas WHERE task_id=?",(task_id,))
+            return 200,{"task_id":task_id,"deleted":True,"replica":True}
         if row["owner_id"]!=principal or body.get("owner_id")!=principal: raise ApiError(403,"owner mismatch")
         if row["status"]!="complete": raise ApiError(409,"task has no completed result to acknowledge")
         db.execute("UPDATE tasks SET result_json=NULL WHERE task_id=?",(task_id,))
+        db.execute("DELETE FROM task_replicas WHERE task_id=?",(task_id,))
+        for url in self.peers:
+            self.enqueue_federation(db,url,"/v1/federation/replica-delete",{"task_id":task_id})
         self.add_event(db,"result_acknowledged_and_deleted",{"task_id":task_id,"owner_id":principal})
         return 200,{"task_id":task_id,"deleted":True}
 
@@ -398,23 +815,36 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def maintenance(coordinator, stop):
+    last_sync=0.0
     while not stop.wait(0.5):
         try:
-            with coordinator.lock,coordinator.connect() as db: coordinator.expire_tasks(db)
+            with coordinator.lock,coordinator.connect() as db:
+                coordinator.expire_tasks(db)
+            coordinator.deliver_outbox()
+            if coordinator.peers and time.monotonic()-last_sync>=2.0:
+                coordinator.sync_snapshot()
+                last_sync=time.monotonic()
         except Exception as exc: print(f"maintenance error: {type(exc).__name__}",flush=True)
 
 
 def main():
-    parser=argparse.ArgumentParser(description="VentilatingAI local coordinator")
+    import os
+    parser=argparse.ArgumentParser(description="VentilatingAI local/federated coordinator")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))
     parser.add_argument("--allow-dev-faucet",action="store_true"); parser.add_argument("--audit-probability",type=float,default=0.5)
     parser.add_argument("--task-timeout",type=float,default=300); parser.add_argument("--tls-cert",type=Path); parser.add_argument("--tls-key",type=Path)
+    parser.add_argument("--coordinator-id",default="coord-local"); parser.add_argument("--public-url")
+    parser.add_argument("--peers-file",type=Path); parser.add_argument("--federation-token",default=os.environ.get("VAI_FEDERATION_TOKEN",""))
     args=parser.parse_args()
     if not 0<=args.audit_probability<=1: parser.error("--audit-probability must be between 0 and 1")
     if args.task_timeout<=0: parser.error("--task-timeout must be positive")
     if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert and --tls-key must be provided together")
-    coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout)
+    try: peers=read_seeds(args.peers_file)
+    except (OSError,ValueError) as exc: parser.error(str(exc))
+    public_url=args.public_url or f"http://127.0.0.1:{args.port}"
+    coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
+                            args.coordinator_id,public_url,peers,args.federation_token)
     server=ThreadingHTTPServer((args.host,args.port),Handler); server.coordinator=coordinator
     scheme="http"
     if args.tls_cert:

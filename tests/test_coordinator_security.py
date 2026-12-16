@@ -94,14 +94,15 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertLess(reputations["worker-b"], 1.0)
 
     def test_unsupported_privacy_mode_fails_closed_before_escrow(self):
-        with self.assertRaises(ApiError) as caught:
-            self._create_task("confidential", privacy_mode="confidential")
-        self.assertEqual(caught.exception.status, 422)
+        for task_id, mode in (("tee-request", "tee"), ("confidential", "confidential")):
+            with self.assertRaises(ApiError) as caught:
+                self._create_task(task_id, privacy_mode=mode)
+            self.assertEqual(caught.exception.status, 422)
         with self.coord.connect() as db:
             balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (self.owner,)).fetchone()[0]
-            task = db.execute("SELECT 1 FROM tasks WHERE task_id=?", ("confidential",)).fetchone()
+            tasks = db.execute("SELECT COUNT(*) FROM tasks WHERE task_id IN ('tee-request','confidential')").fetchone()[0]
         self.assertEqual(balance, 20)
-        self.assertIsNone(task)
+        self.assertEqual(tasks, 0)
 
     def test_escrow_timeout_refunds_once_and_persists(self):
         self._create_task("expires")

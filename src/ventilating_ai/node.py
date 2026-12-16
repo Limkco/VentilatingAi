@@ -12,6 +12,7 @@ from .crypto import (
 )
 from .http_client import ApiClientError, request_json
 from .model_adapter import run_local_model
+from .federation import read_seeds
 
 
 def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
@@ -48,7 +49,8 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
 
 def main():
     parser = argparse.ArgumentParser(description="VentilatingAI worker node")
-    parser.add_argument("--coordinator", default="http://127.0.0.1:8787")
+    parser.add_argument("--coordinator", help="compatibility seed; prefer --seeds-file")
+    parser.add_argument("--seeds-file", type=Path, help="text file containing one coordinator URL per line")
     parser.add_argument("--worker-id", required=True)
     parser.add_argument("--data-dir", type=Path, default=Path(".vai/nodes"))
     parser.add_argument("--poll-interval", type=float, default=0.5)
@@ -58,6 +60,11 @@ def main():
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
+    seed_urls = read_seeds(args.seeds_file)
+    if args.coordinator and args.coordinator.rstrip("/") not in seed_urls:
+        seed_urls.insert(0, args.coordinator.rstrip("/"))
+    if not seed_urls:
+        parser.error("provide --seeds-file or --coordinator")
     node_dir = args.data_dir / args.worker_id
     encryption_key = load_or_create_rsa(node_dir)
     signing_key = load_or_create_signing(node_dir)
@@ -67,19 +74,49 @@ def main():
         "signing_public_key": public_pem(signing_key.public_key()),
     }
     register["proof"] = b64(signing_key.sign(canonical_json(register)))
-    request_json(args.coordinator, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
-    print(f"[{args.worker_id}] registered", flush=True)
+    home_seed = None
+    for seed in seed_urls:
+        try:
+            request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
+            home_seed = seed
+            print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
+            break
+        except ApiClientError as exc:
+            print(f"[{args.worker_id}] seed unavailable ({type(exc).__name__}); trying next: {seed}", flush=True)
+    if home_seed is None:
+        raise SystemExit("No seed coordinator accepted node registration")
     last_heartbeat = 0.0
     identity = ("node", args.worker_id, signing_key)
+    seed_cursor = 0
     try:
         while True:
             now = time.monotonic()
             if now - last_heartbeat >= 5:
-                request_json(args.coordinator, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id},
-                             identity=identity, ca_cert=args.ca_cert)
+                try:
+                    request_json(home_seed, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id},
+                                 identity=identity, ca_cert=args.ca_cert)
+                except ApiClientError:
+                    for candidate in seed_urls:
+                        if candidate == home_seed: continue
+                        try:
+                            request_json(candidate, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
+                            home_seed = candidate
+                            print(f"[{args.worker_id}] changed home coordinator to {candidate}", flush=True)
+                            break
+                        except ApiClientError:
+                            continue
                 last_heartbeat = now
-            worked = process_one(args.coordinator, args.worker_id, encryption_key, signing_key,
-                                 args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert)
+            worked = False
+            for offset in range(len(seed_urls)):
+                seed = seed_urls[(seed_cursor + offset) % len(seed_urls)]
+                try:
+                    worked = process_one(seed, args.worker_id, encryption_key, signing_key,
+                                         args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert)
+                except ApiClientError:
+                    continue
+                if worked:
+                    seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)
+                    break
             if args.once:
                 break
             if not worked:

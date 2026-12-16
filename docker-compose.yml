@@ -1,0 +1,118 @@
+services:
+  coordinator-a:
+    build: .
+    command:
+      - python
+      - -m
+      - ventilating_ai.coordinator
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8787"
+      - --coordinator-id
+      - coord-a
+      - --public-url
+      - http://coordinator-a:8787
+      - --peers-file
+      - /app/deploy/coord-a-peers.txt
+      - --db
+      - /data/coordinator.sqlite3
+      - --data-dir
+      - /data/keys
+      - --allow-dev-faucet
+      - --audit-probability
+      - "1.0"
+    environment:
+      VAI_FEDERATION_TOKEN: ${VAI_FEDERATION_TOKEN:-dev-only-change-this-federation-secret-please}
+    ports:
+      - "8787:8787"
+    volumes:
+      - coordinator-a-data:/data
+    networks: [vai-mesh]
+    restart: unless-stopped
+
+  coordinator-b:
+    build: .
+    command:
+      - python
+      - -m
+      - ventilating_ai.coordinator
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8788"
+      - --coordinator-id
+      - coord-b
+      - --public-url
+      - http://coordinator-b:8788
+      - --peers-file
+      - /app/deploy/coord-b-peers.txt
+      - --db
+      - /data/coordinator.sqlite3
+      - --data-dir
+      - /data/keys
+      - --allow-dev-faucet
+      - --audit-probability
+      - "1.0"
+    environment:
+      VAI_FEDERATION_TOKEN: ${VAI_FEDERATION_TOKEN:-dev-only-change-this-federation-secret-please}
+    ports:
+      - "8788:8788"
+    volumes:
+      - coordinator-b-data:/data
+    networks: [vai-mesh]
+    restart: unless-stopped
+
+  node-a:
+    build: .
+    command:
+      - python
+      - -m
+      - ventilating_ai.node
+      - --worker-id
+      - worker-a
+      - --seeds-file
+      - /app/deploy/seeds-a.txt
+      - --data-dir
+      - /data/nodes
+      - --poll-interval
+      - "0.5"
+    volumes:
+      - node-a-data:/data
+    networks: [vai-mesh]
+    depends_on:
+      - coordinator-a
+      - coordinator-b
+    restart: unless-stopped
+
+  node-b:
+    build: .
+    command:
+      - python
+      - -m
+      - ventilating_ai.node
+      - --worker-id
+      - worker-b
+      - --seeds-file
+      - /app/deploy/seeds-b.txt
+      - --data-dir
+      - /data/nodes
+      - --poll-interval
+      - "0.5"
+    volumes:
+      - node-b-data:/data
+    networks: [vai-mesh]
+    depends_on:
+      - coordinator-a
+      - coordinator-b
+    restart: unless-stopped
+
+networks:
+  vai-mesh:
+    driver: bridge
+
+volumes:
+  coordinator-a-data:
+  coordinator-b-data:
+  node-a-data:
+  node-b-data:

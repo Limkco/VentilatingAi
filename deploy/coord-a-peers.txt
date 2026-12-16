@@ -1,0 +1,2 @@
+# Coordinator peer URLs reachable from the Docker bridge.
+http://coordinator-b:8788

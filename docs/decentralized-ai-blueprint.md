@@ -404,9 +404,40 @@
 - 客户端与节点首注册均验证 Ed25519 持钥证明；后续非公开 API 请求均签名覆盖 HTTP 方法、完整目标路径、时间戳、随机 nonce 和原始请求体摘要。协调器拒绝无签名、篡改签名、过期时间戳和重放 nonce。健康检查、公钥引导和带证明的身份注册是协议引导例外。
 - 可用 `--tls-cert/--tls-key` 启动 HTTPS；HTTP 默认只用于本机演示。客户端/节点以 `--ca-cert` 验证协调器证书。
 - SQLite 账户和签名哈希链事件在重启后恢复；任务有截止时间，后台过期处理会退款一次、清理活动密文并写入账本事件。
-- CLI 必须显式选择隐私档位；明确的 `confidential` 请求会在任务托管前被拒绝；目前仅允许明示的 `worker-visible`，因此没有隐私等级静默降级。
+- CLI 必须显式选择隐私档位；`tee`（P2）与 `confidential` 当前在任务托管前被拒绝；仅明示的 `worker-visible` 可运行。`tee.py` 提供无实现的 fail-closed provider 接口桩，不会静默降级。
 - 自动化测试覆盖伪造签名拒绝、抽查结果不一致时信誉扣减/退款、超时托管退款与重启恢复，以及基础加密/签名往返。三节点演示额外验证真实 HTTP 流程与重启余额保持。
+
+## 19. 第二阶段：最小协调器联邦协议
+
+### 19.1 拓扑与配置
+
+- 每个协调器使用独立 SQLite 文件和持久目录，以 `coordinator_id`、`public_url` 标识；可在 peer 列表中互相配置。没有固定 leader；任务 escrow/account 由提交请求的 home coordinator 记账。
+- `--peers-file` 是纯文本文件，每行一个 peer base URL，空行与 `#` 注释忽略。`VAI_FEDERATION_TOKEN` 为该小型信任域的共享高熵 token；每个联邦 POST 都签 HMAC-SHA256，签名绑定方法、目标路径、Unix 时间戳、nonce 和 body hash。接收端验证签名、90 秒时间窗和 nonce 唯一性。
+- 共享 token 是一个明确的原型取舍：任意获知 token 的 peer 都能伪装为其他 peer。公网/跨机器必须用 HTTPS、限制 peer 网络入口、从安全渠道分发随机 token；后续版本应换成每 peer 公钥签名和显式信任根。
+
+### 19.2 节点发现与注册同步
+
+- 种子文件为一行一个协调器 URL 的 UTF-8 文本，支持空行和 `#` 注释。节点按顺序试连，首个可用协调器成为当前 home；节点在所有种子上轮询任务，home 不可达时尝试切换注册。
+- home 节点注册含 Worker ID、RSA 加密公钥和 Ed25519 签名公钥，并附私钥持有证明。协调器每两秒将本地在线节点公钥、home URL 和本地账本尾部 `seq/hash` 快照广播到配置 peers；不转发自己缓存的 remote worker，避免 gossip 循环。
+- 同一联邦中 Worker ID 必须唯一。接收端遇到 ID 与另一密钥冲突时拒绝更新，不能静默接管身份。remote worker 在其来源 coordinator 失联一段时间后从发现列表中过期。
+- 账本交换的是各自尾部事件序号与哈希摘要，存入 `peer_summaries`；不合并账本、不共享账户余额、不制造全局总账。
+
+### 19.3 任务跨协调器、镜像与结算
+
+1. 客户端请求协调器 A 获取本地与近期同步的远端 Worker 公钥，为每个候选 Worker 单独生成绑定 task ID/worker ID 的加密 envelope；完整 task declaration 由客户端签名。
+2. A 在本地事务中托管点数、选取 primary/可选 auditor，并写入任务与待执行 assignment。若选中 B 的 Worker，A 向 B 发送 `POST /v1/federation/dispatch`，包含原始签名声明、目标 Worker 的 envelope、结果接收公钥和任务 deadline；B 验证联邦认证、客户端声明和 Worker 属地，持久化 `foreign_tasks` 后 ACK。
+3. A 同时向 peers 发送 `POST /v1/federation/replica` 保存加密任务状态快照。配置了 peers 却没有任何 peer ACK 时，不向客户端返回 accepted，并回滚本地 escrow 事务。peer 快照只作备份；不执行无条件双写结算。
+4. B 的 Worker 通过已签名的普通 claim API 领取 foreign task，运行本地模型并签回包。B 把结果放入 SQLite federation outbox，再异步向 A 的 `POST /v1/federation/result` 回传。网络断开或 A 重启时 outbox 保留并重试；收到 ACK 后删除 B 的输入/结果密文。
+5. A 验证结果 Worker 签名与 assignment，完成抽查比对后结算 escrow。请求方点数在 A 扣除；远端 Worker 奖励通过 `POST /v1/federation/credit` 送回 Worker home coordinator，以 `(task_id, worker_id)` 幂等键避免重复发点。账本摘要之后 gossip 更新。
+6. A 完成/拒绝/超时/客户端 ACK 后更新或删除 peer replica。输入 envelope 在任务终态清理；加密输出只保留到客户端验证并 ACK。
+
+### 19.4 故障模型与限制
+
+- 接受任务之前必须有本地持久化，且 peer 配置时至少有一个 peer 接收快照；远端执行结果与点数奖励使用持久 outbox 重试。因此协调器短暂宕机不会丢掉已确认的任务记录或已完成的远程执行结果。
+- 这是**耐故障存储与最终补交**，不是双节点自动 leader failover：若 home coordinator 永久消失，peer 上的镜像不能安全地证明谁有权修改余额/结算；若任务只在 home 的 Worker 上等待，peer 冷备份保留任务但不会自动接管计算。恢复或人工迁移需要遵循明确的单写者/fencing 方案。
+- 两节点网络分区时，两边不能同时安全写同一账户。原型仍让 home coordinator 做单写者；不能宣称强一致、零停机或拜占庭容错。要支持无协调器 home 的安全自动结算，需要多方共识/阈值授权，超出本阶段最小版范围。
+- 共享 token 是成员准入，不是无许可加入；用户无需逐任务批准，任何新协调器加入仍需已有 peer 的网络配置与 token。协议不存在“上帝视角”服务，但每个协调器能看见它路由的节点/任务元数据。
 
 ---
 
-**文档结论**：建议以“客户端持钥、任务黑盒化、短生命周期 Agent、验证后结算、可迁移账务”为第一性原则，先交付一个小而真实的端到端 MVP。真正的去中心化不是没有任何信任，而是把信任假设写清楚、限制权限、允许验证并保证用户可退出。
+**文档结论**：阶段一形成单协调器闭环；阶段二增加互相配置的协调器 peer、节点发现、密文任务路由、冗余任务快照与最终 outbox 结算。信任被缩小到明确的 peer 配置、短期共享 token 与 home-account 单写者，而非隐藏的中心服务；更强的自治加入和自动共识仍需后续设计。

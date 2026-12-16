@@ -1,0 +1,3 @@
+# Preferred home coordinator, then failover/discovery seeds.
+http://coordinator-a:8787
+http://coordinator-b:8788
