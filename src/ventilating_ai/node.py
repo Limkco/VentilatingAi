@@ -1,4 +1,4 @@
-"""Worker node: register, heartbeat, claim encrypted tasks, run placeholder inference, sign result."""
+"""Worker node: signed registration/requests and pluggable local-model inference."""
 from __future__ import annotations
 
 import argparse
@@ -11,19 +11,14 @@ from .crypto import (
     load_or_create_rsa, load_or_create_signing, load_rsa_public, public_pem,
 )
 from .http_client import ApiClientError, request_json
+from .model_adapter import run_local_model
 
 
-def execute_placeholder(payload: dict) -> dict:
-    """Deterministic demo-only inference. Replace with a sandboxed model runtime."""
-    prompt = payload.get("prompt")
-    if not isinstance(prompt, str):
-        raise ValueError("task payload must contain a string 'prompt'")
-    # Stable by design so independent audit executions can compare result digests.
-    return {"answer": f"占位推理结果：{prompt}", "model": "placeholder-v1"}
-
-
-def process_one(base_url, worker_id, encryption_key, signing_key):
-    _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id})
+def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
+                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None):
+    identity = ("node", worker_id, signing_key)
+    _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id},
+                               identity=identity, ca_cert=ca_cert)
     task = response.get("task")
     if not task:
         return False
@@ -31,7 +26,7 @@ def process_one(base_url, worker_id, encryption_key, signing_key):
     try:
         plaintext = decrypt_worker_envelope(task["envelope"], task_id, worker_id, encryption_key)
         payload = json.loads(plaintext.decode("utf-8"))
-        result = execute_placeholder(payload)
+        result = run_local_model(payload, ollama_model, ollama_url, model_timeout)
         result_bytes = canonical_json(result)
         encrypted = encrypt_for_client(result_bytes, task_id, load_rsa_public(task["client_public_key"]))
         fields = {
@@ -41,10 +36,11 @@ def process_one(base_url, worker_id, encryption_key, signing_key):
             "encrypted_result": encrypted,
         }
         signed = {**fields, "signature": b64(signing_key.sign(canonical_json(fields)))}
-        request_json(base_url, "POST", f"/v1/tasks/{task_id}/result", signed)
-        print(f"[{worker_id}] completed task {task_id}", flush=True)
+        request_json(base_url, "POST", f"/v1/tasks/{task_id}/result", signed,
+                     identity=identity, ca_cert=ca_cert)
+        print(f"[{worker_id}] completed task {task_id} ({result.get('backend')})", flush=True)
     except Exception as exc:
-        # Do not log prompts, decrypted payloads, result content or key material.
+        # Never log prompts, decrypted payloads, model output, keys or raw Ollama errors.
         print(f"[{worker_id}] task {task_id} failed ({type(exc).__name__})", flush=True)
         raise
     return True
@@ -56,6 +52,10 @@ def main():
     parser.add_argument("--worker-id", required=True)
     parser.add_argument("--data-dir", type=Path, default=Path(".vai/nodes"))
     parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--ollama-model", help="local Ollama model tag; if unavailable, marked placeholder fallback is used")
+    parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument("--model-timeout", type=float, default=120)
+    parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
     node_dir = args.data_dir / args.worker_id
@@ -66,16 +66,20 @@ def main():
         "encryption_public_key": public_pem(encryption_key.public_key()),
         "signing_public_key": public_pem(signing_key.public_key()),
     }
-    request_json(args.coordinator, "POST", "/v1/workers/register", register)
+    register["proof"] = b64(signing_key.sign(canonical_json(register)))
+    request_json(args.coordinator, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
     print(f"[{args.worker_id}] registered", flush=True)
     last_heartbeat = 0.0
+    identity = ("node", args.worker_id, signing_key)
     try:
         while True:
             now = time.monotonic()
             if now - last_heartbeat >= 5:
-                request_json(args.coordinator, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id})
+                request_json(args.coordinator, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id},
+                             identity=identity, ca_cert=args.ca_cert)
                 last_heartbeat = now
-            worked = process_one(args.coordinator, args.worker_id, encryption_key, signing_key)
+            worked = process_one(args.coordinator, args.worker_id, encryption_key, signing_key,
+                                 args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert)
             if args.once:
                 break
             if not worked:
