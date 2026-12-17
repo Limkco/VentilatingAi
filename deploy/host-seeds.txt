@@ -1,0 +1,2 @@
+# Runtime host seed pins are generated into deploy/runtime/host-seeds.txt.
+# Each line format: https://coordinator.example:8787 coordinator-id sha256:<64-hex-SPKI-fingerprint>

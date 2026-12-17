@@ -1,1 +1,110 @@
-# VentilatingAi
+# VentilatingAI 0.3.0
+
+> **执行逻辑链**
+>
+> `家庭节点仅出站连协调器` → `协调器用固定公钥互认` → `客户端签名并加密提交文本任务` → `Worker 本地执行（P1 时可见明文）` → `抽查/签名验证` → `只给完成任务的 Worker 记点并更新信誉` → `客户端解密结果并查看余额/信誉`
+>
+> ```mermaid
+> flowchart LR
+>   N[家庭节点\n出站长轮询] -->|注册/领取| C[协调器 peer\nEd25519 pin互认]
+>   U[客户端\n设备绑定身份] -->|P1显式确认\n签名+加密| C
+>   C -->|仅密文任务| N
+>   N -->|签名结果| C
+>   C -->|抽查验证后结算| L[本地签名账本\n积分与信誉]
+>   C -->|结果密文| U
+> ```
+
+个人自托管节点与文本问答的实验性实现。点数不可转让、不能提现、不上链。**P1 执行期间 Worker 会看到明文；不适合敏感数据或公网生产。**
+
+## 快速开始（Docker Compose）
+
+> **醒目安全警告：开发 faucet 会凭空生成演示点数。** `scripts/start_federation.sh` 和 `scripts/demo_federation.sh` 是本地教程/demo 例外，会默认打开 faucet；它们不是生产启动方式。生产部署必须设置 `VAI_ALLOW_DEV_FAUCET=0`。直接 Compose 的默认值为 `0`，Coordinator 无环境变量时也默认关闭，并会在启动日志明确显示状态。公网运行前必须使用 TLS；当前 Worker 执行时可见任务明文。
+
+需要 Docker Compose v2、Python 3.10+。在仓库根目录，先准备主机侧客户端环境：
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+export PYTHONPATH="$PWD/src"
+```
+
+启动双协调器和两个 Worker（一条命令）：
+
+```bash
+./scripts/start_federation.sh
+```
+
+启动脚本在 Docker 命名卷中分别生成协调器签名密钥，读取 SHA-256 指纹并生成互相固定的 `deploy/runtime/` 配置，然后启动 Compose。此教程启动器默认将 `VAI_ALLOW_DEV_FAUCET=1` 以便本机演示；直接运行 Compose 默认关闭 faucet，生产环境也应保持 `VAI_ALLOW_DEV_FAUCET=0`。首次本地演示可发放开发额度（**仅显式开启的开发 faucet，不是正式发行方式**）：
+
+```bash
+python -m ventilating_ai.client --coordinator http://127.0.0.1:8787 \
+  --seeds-file deploy/runtime/host-seeds.txt grant-demo --owner alice --amount 10
+```
+
+随后运行一次问答并在同一命令结果中查看余额和执行者信誉：
+
+```bash
+python -m ventilating_ai.client --coordinator http://127.0.0.1:8787 \
+  --seeds-file deploy/runtime/host-seeds.txt ask --owner alice \
+  --privacy-mode worker-visible --prompt "解释去中心化 AI。"
+```
+
+`worker-visible` 是明确的 P1 确认：Worker 在推理时能够读到输入。正式点数只能由已验证完成的任务产生；开发 faucet 在生产配置中默认关闭。
+
+查看用户余额、节点信誉/状态或节点获点余额：`balance --owner alice`、`workers`、`worker-balance --owner alice --worker-id worker-a`（这些子命令前同样传入上面的 `--coordinator` 和 `--seeds-file` 全局参数）。关闭容器但保留数据卷：`docker compose down`；慎用 `-v`，它会删除卷内余额和协调器密钥。运行两协调器结算演示：`./scripts/demo_federation.sh`。
+
+> 当前执行环境没有 Docker，因此 Compose 启动与两容器演示未实际运行；只验证了 Compose YAML 格式。真实部署请使用有效 TLS 证书、可互通的 HTTPS URL 和安全备份的协调器身份密钥。
+
+## 家庭宽带节点如何加入（NAT 友好）
+
+家庭节点**不需要公网 IP、不开放入站端口、不做路由器端口转发**。只需能主动访问协调器的 HTTPS 地址：
+
+1. 管理员提供已核对指纹的 `seeds.txt`，每行格式为 `https://协调器域名:端口 coordinator-id sha256:64位十六进制指纹`。
+2. 节点主机安装 Python 依赖后启动：
+   ```bash
+   export PYTHONPATH=/path/to/VentilatingAi/src
+   python -m ventilating_ai.node --worker-id my-home-node \
+     --seeds-file /path/to/seeds.txt --ca-cert /path/to/ca.pem
+   ```
+3. 节点通过出站请求完成签名注册、心跳和有界长轮询领取任务；结果也通过出站连接提交。关闭进程即可退出。
+
+Coordinator seeds/peer 配置文件每行必须含 URL、协调器 ID 与 Ed25519 公钥 SHA-256 指纹。获取某协调器本机指纹：`python -m ventilating_ai.coordinator --coordinator-id coord-a --data-dir .vai/coord-a --show-federation-fingerprint`。将公钥指纹通过可信的独立渠道核对；不能从刚刚连接的同一不可信网络“盲信任首次密钥”。远程 URL 的客户端/节点种子同样要求指纹。公网部署必须启用 TLS：公钥固定可识别协调器身份，但不加密 HTTP，也不认证普通 API 响应。
+
+## 联邦身份和抗女巫规则
+
+- 每个协调器持有独立 Ed25519 私钥；联邦请求签名覆盖 HTTP 方法、路径、时间、nonce 和请求体摘要。接收协调器仅接受 peer 配置中 ID/公钥指纹匹配的签名，并拒绝重放 nonce。共享 HMAC token 已移除。
+- 节点和客户端在注册时用身份密钥与设备密钥双签绑定；同一协调器内，一个设备密钥在同一角色最多绑定一个身份，身份不可无声换设备。客户端和节点应备份/迁移身份密钥与 `.device` 设备密钥；没有密钥恢复机制。
+- 每个来源 IP、每种身份角色，每小时最多注册 5 个新身份。此限制适用于反复创建身份的轻量成本，并非物理设备证明；多公网 IP、密钥重置或分布式代理仍可能绕过。
+- 已注册客户端可查询 Worker 的公开信誉和点数余额（用于核对服务奖励）；客户端自己的账户余额仍只能由该 owner 身份读取。
+- Worker 初始信誉为 0；低信誉最多 1 个并发任务、每小时最多 3 个完成任务。信誉达到 0.5 后最多 3 并发/10 单每小时，达到 1 后最多 25 单每小时。只在验证完成后增加信誉并发放 1 点；抽查不一致会扣信誉并退款。客户端为每个任务支付 escrow，点数不可转让。
+- `grant-demo` 只在开发模式 `--allow-dev-faucet` 开启时造演示额度，生产协调器默认关闭；生产没有管理接口可凭空发行点数。
+- 设备密钥绑定不是可信硬件证明；真实物理设备唯一性、抗代理池/Sybil 的强保证仍需硬件背书、费用/押金或人工外部信任机制，本版本不提供。
+
+## 隐私、安全和故障边界
+
+- **P1 `worker-visible`**：CLI 每次提交必须显式指定。任务通过 RSA-OAEP 封装 AES-256-GCM 密钥，保护传输和存储；目标 Worker 解密推理时可见明文。
+- **P2 `tee` / `confidential`**：当前没有可用硬件执行 provider；在任务托管前失败关闭，不静默降级。
+- 协调器对已固定 peer 的请求进行 Ed25519 签名互认；节点/客户端 API 请求使用 Ed25519 签名、时间戳和 nonce。TLS 仍必须用于公网传输。公钥引导 endpoint 只用于指纹核验。
+- 每协调器单独维护 SQLite 点数账户及签名哈希链；ledger summary 交换不是全局共识。配置的 peer 可镜像任务并靠 outbox 最终重试；home 协调器长期/永久丢失、网络分区自动选主、拜占庭容错和自动余额迁移均不保证。
+- 输入密文在任务完成、拒绝或超时后清理；结果密文在客户端 ACK 后逻辑删除。WAL、磁盘快照与 SSD 写放大意味着不保证物理擦除。
+- 当前无模型执行沙箱、TEE、强反女巫凭证、密钥轮换和共识协议。协调器看到任务元数据；不要运行不可信模型代码或处理敏感数据。
+
+## 本机单协调器演示
+
+```bash
+PYTHONPATH=src ./scripts/demo_three_nodes.sh
+```
+
+该演示启动一个协调器和三个本地节点，运行抽查、结算和重启余额验证。需要 Ollama 时先准备模型，再设置 `OLLAMA_MODEL=qwen2.5:3b`。普通模式使用标记为 placeholder 的结果，不伪装成真实模型推理。
+
+## 版本、测试与开发
+
+```bash
+python -m ventilating_ai.client --version
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
+
+用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，安全审查与已知边界见 [`docs/security-review.md`](docs/security-review.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。

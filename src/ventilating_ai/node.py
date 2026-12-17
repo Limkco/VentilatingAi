@@ -1,0 +1,153 @@
+"""Worker node: signed registration/requests and pluggable local-model inference."""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+from .crypto import (
+    b64, canonical_json, decrypt_worker_envelope, digest, encrypt_for_client,
+    load_or_create_rsa, load_or_create_signing, load_rsa_public, public_pem,
+)
+from .http_client import ApiClientError, request_json
+from .model_adapter import run_local_model
+from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
+
+
+def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
+                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None, long_poll_seconds=3.0):
+    identity = ("node", worker_id, signing_key)
+    _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id,"wait_seconds":long_poll_seconds},
+                               identity=identity, ca_cert=ca_cert)
+    task = response.get("task")
+    if not task:
+        return False
+    task_id = task["task_id"]
+    try:
+        plaintext = decrypt_worker_envelope(task["envelope"], task_id, worker_id, encryption_key)
+        payload = json.loads(plaintext.decode("utf-8"))
+        result = run_local_model(payload, ollama_model, ollama_url, model_timeout)
+        result_bytes = canonical_json(result)
+        encrypted = encrypt_for_client(result_bytes, task_id, load_rsa_public(task["client_public_key"]))
+        fields = {
+            "task_id": task_id,
+            "worker_id": worker_id,
+            "result_digest": digest(result_bytes),
+            "encrypted_result": encrypted,
+        }
+        signed = {**fields, "signature": b64(signing_key.sign(canonical_json(fields)))}
+        request_json(base_url, "POST", f"/v1/tasks/{task_id}/result", signed,
+                     identity=identity, ca_cert=ca_cert)
+        print(f"[{worker_id}] completed task {task_id} ({result.get('backend')})", flush=True)
+    except Exception as exc:
+        # Never log prompts, decrypted payloads, model output, keys or raw Ollama errors.
+        print(f"[{worker_id}] task {task_id} failed ({type(exc).__name__})", flush=True)
+        raise
+    return True
+
+
+def main():
+    from . import __version__
+    parser = argparse.ArgumentParser(description=f"VentilatingAI {__version__} worker node")
+    parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
+    parser.add_argument("--coordinator", help="compatibility seed; prefer --seeds-file")
+    parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin for a direct non-local coordinator URL")
+    parser.add_argument("--seeds-file", type=Path, help="seed lines: URL COORDINATOR_ID SHA256_FINGERPRINT")
+    parser.add_argument("--worker-id", required=True)
+    parser.add_argument("--data-dir", type=Path, default=Path(".vai/nodes"))
+    parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--long-poll-seconds", type=float, default=3.0, help="outbound task long-poll duration (0 disables long polling)")
+    parser.add_argument("--ollama-model", help="local Ollama model tag; if unavailable, marked placeholder fallback is used")
+    parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument("--model-timeout", type=float, default=120)
+    parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
+    parser.add_argument("--once", action="store_true", help="register and process at most one task")
+    args = parser.parse_args()
+    seed_entries = read_seed_entries(args.seeds_file)
+    if args.coordinator and args.coordinator.rstrip("/") not in [e.url for e in seed_entries]:
+        seed_entries.insert(0,Seed(args.coordinator.rstrip("/"),None,args.coordinator_fingerprint))
+    if not seed_entries:
+        parser.error("provide --seeds-file or --coordinator")
+    seed_urls=[e.url for e in seed_entries]
+    seed_by_url={e.url:e for e in seed_entries}
+    verified=set()
+    def verify_seed(url):
+        if url not in verified:
+            verify_coordinator_pin(url,seed_by_url[url].fingerprint,args.ca_cert,expected_id=seed_by_url[url].coordinator_id)
+            verified.add(url)
+    node_dir = args.data_dir / args.worker_id
+    encryption_key = load_or_create_rsa(node_dir)
+    signing_key = load_or_create_signing(node_dir)
+    device_key = load_or_create_signing(args.data_dir / ".device")
+    register = {
+        "worker_id": args.worker_id,
+        "encryption_public_key": public_pem(encryption_key.public_key()),
+        "signing_public_key": public_pem(signing_key.public_key()),
+        "device_public_key": public_pem(device_key.public_key()),
+    }
+    register["proof"] = b64(signing_key.sign(canonical_json(register)))
+    register["device_proof"] = b64(device_key.sign(canonical_json({"role":"worker","identity_id":args.worker_id,"device_public_key":register["device_public_key"]})))
+    home_seed = None
+    for seed in seed_urls:
+        try:
+            verify_seed(seed)
+            request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
+            home_seed = seed
+            print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
+            break
+        except (ApiClientError,FederationError) as exc:
+            print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+    if home_seed is None:
+        raise SystemExit("No seed coordinator accepted node registration")
+    last_heartbeat = 0.0
+    identity = ("node", args.worker_id, signing_key)
+    seed_cursor = 0
+    try:
+        while True:
+            now = time.monotonic()
+            if now - last_heartbeat >= 5:
+                try:
+                    request_json(home_seed, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id},
+                                 identity=identity, ca_cert=args.ca_cert)
+                except ApiClientError:
+                    for candidate in seed_urls:
+                        if candidate == home_seed: continue
+                        try:
+                            verify_seed(candidate)
+                            request_json(candidate, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
+                            home_seed = candidate
+                            print(f"[{args.worker_id}] changed home coordinator to {candidate}", flush=True)
+                            break
+                        except (ApiClientError,FederationError):
+                            continue
+                last_heartbeat = now
+            worked = False
+            for offset in range(len(seed_urls)):
+                seed = seed_urls[(seed_cursor + offset) % len(seed_urls)]
+                try:
+                    verify_seed(seed)
+                    worked = process_one(seed, args.worker_id, encryption_key, signing_key,
+                                         args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert,
+                                         args.long_poll_seconds)
+                except (ApiClientError,FederationError):
+                    continue
+                except Exception as exc:
+                    # A task/model failure must not terminate the long-lived worker process.
+                    print(f"[{args.worker_id}] task processing failed ({type(exc).__name__}); continuing", flush=True)
+                    break
+                if worked:
+                    seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)
+                    break
+            if args.once:
+                break
+            if not worked:
+                time.sleep(max(0.05, args.poll_interval))
+    except KeyboardInterrupt:
+        print(f"[{args.worker_id}] stopping", flush=True)
+    except ApiClientError as exc:
+        raise SystemExit(f"[{args.worker_id}] coordinator error: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()

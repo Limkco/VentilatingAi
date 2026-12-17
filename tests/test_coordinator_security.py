@@ -1,0 +1,193 @@
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ventilating_ai.coordinator import ApiError, Coordinator
+from ventilating_ai.crypto import (
+    b64, canonical_json, digest, encrypt_for_worker, load_or_create_rsa,
+    load_or_create_signing, public_pem,
+)
+from ventilating_ai.http_client import auth_headers
+
+
+class CoordinatorSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.coord = Coordinator(root / "coordinator.sqlite3", root / "keys", True, 1.0, 3600)
+        self.owner = "test-owner"
+        self.client_enc = load_or_create_rsa(root / "client-enc")
+        self.client_sign = load_or_create_signing(root / "client-sign")
+        self.client_device = load_or_create_signing(root / "client-device")
+        self.client_pub = public_pem(self.client_enc.public_key())
+        self.client_sign_pub = public_pem(self.client_sign.public_key())
+        self._register_client()
+        self.workers = {}
+        for worker_id in ("worker-a", "worker-b"):
+            enc = load_or_create_rsa(root / worker_id / "enc")
+            sign = load_or_create_signing(root / worker_id / "sign")
+            device = load_or_create_signing(root / worker_id / "device")
+            reg = {"worker_id": worker_id, "encryption_public_key": public_pem(enc.public_key()),
+                   "signing_public_key": public_pem(sign.public_key()),
+                   "device_public_key":public_pem(device.public_key())}
+            reg["proof"] = b64(sign.sign(canonical_json(reg)))
+            reg["device_proof"] = b64(device.sign(canonical_json({"role":"worker","identity_id":worker_id,"device_public_key":reg["device_public_key"]})))
+            with self.coord.connect() as db:
+                self.coord.register_worker(db, reg)
+            self.workers[worker_id] = (enc, sign)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _register_client(self):
+        registration = {"owner_id": self.owner, "encryption_public_key": self.client_pub,
+                        "signing_public_key": self.client_sign_pub,
+                        "device_public_key":public_pem(self.client_device.public_key())}
+        registration["proof"] = b64(self.client_sign.sign(canonical_json(registration)))
+        registration["device_proof"] = b64(self.client_device.sign(canonical_json({"role":"client","identity_id":self.owner,"device_public_key":registration["device_public_key"]})))
+        with self.coord.connect() as db:
+            self.coord.register_client(db, registration)
+
+    def _create_task(self, task_id, privacy_mode="worker-visible"):
+        with self.coord.connect() as db:
+            self.coord.ensure_account(db, self.owner)
+            db.execute("UPDATE accounts SET balance=20 WHERE account_id=?", (self.owner,))
+        plaintext = canonical_json({"prompt": "test prompt"})
+        envelopes = {wid: encrypt_for_worker(plaintext, task_id, wid, pair[0].public_key())
+                     for wid, pair in self.workers.items()}
+        task = {"task_id": task_id, "owner_id": self.owner,
+                "client_public_key": self.client_pub,
+                "client_signing_public_key": self.client_sign_pub,
+                "privacy_mode": privacy_mode, "envelopes": envelopes}
+        task["signature"] = b64(self.client_sign.sign(canonical_json(task)))
+        with self.coord.connect() as db:
+            return self.coord.submit_task(db, task)
+
+    def _signed_result(self, task_id, worker_id, result_digest):
+        _, signing = self.workers[worker_id]
+        fields = {"task_id": task_id, "worker_id": worker_id,
+                  "result_digest": result_digest,
+                  "encrypted_result": {"nonce": b64(b"n" * 12),
+                                       "ciphertext": b64(b"ciphertext"),
+                                       "wrapped_key": b64(b"wrapped-key")}}
+        return {**fields, "signature": b64(signing.sign(canonical_json(fields)))}
+
+    def test_new_workers_start_at_zero_and_have_one_active_task_limit(self):
+        with self.coord.connect() as db:
+            values=[r[0] for r in db.execute("SELECT reputation FROM workers ORDER BY worker_id")]
+            balances=[r[0] for r in db.execute("SELECT balance FROM accounts WHERE account_id LIKE 'worker-%'")]
+        self.assertEqual(values,[0.0,0.0])
+        self.assertEqual(balances,[0,0])
+        self._create_task("new-worker-first")
+        with self.assertRaises(ApiError) as caught:
+            self._create_task("new-worker-second")
+        self.assertEqual(caught.exception.status,409)
+        self.assertIn("capacity",caught.exception.message)
+
+    def test_low_reputation_hourly_completion_limit_is_three(self):
+        for index in range(3):
+            task_id=f"low-rep-{index}"
+            self._create_task(task_id)
+            with self.coord.connect() as db:
+                db.execute("UPDATE tasks SET status='complete' WHERE task_id=?",(task_id,))
+        with self.assertRaises(ApiError) as caught:
+            self._create_task("low-rep-over-quota")
+        self.assertEqual(caught.exception.status,409)
+
+    def test_device_binding_rejects_multiple_worker_identities(self):
+        root=Path(self.temp.name)
+        device=load_or_create_signing(root / "worker-a" / "device")
+        enc=load_or_create_rsa(root / "alias" / "enc")
+        sign=load_or_create_signing(root / "alias" / "sign")
+        reg={"worker_id":"worker-a-alias","encryption_public_key":public_pem(enc.public_key()),
+             "signing_public_key":public_pem(sign.public_key()),"device_public_key":public_pem(device.public_key())}
+        reg["proof"]=b64(sign.sign(canonical_json(reg)))
+        reg["device_proof"]=b64(device.sign(canonical_json({"role":"worker","identity_id":reg["worker_id"],"device_public_key":reg["device_public_key"]})))
+        with self.coord.connect() as db, self.assertRaises(ApiError) as caught:
+            self.coord.register_worker(db,reg,source_ip="device-test")
+        self.assertEqual(caught.exception.status,409)
+        self.assertIn("already bound",caught.exception.message)
+
+    def test_registration_rate_limit_caps_new_identities_per_ip(self):
+        for index in range(6):
+            worker_id=f"rate-worker-{index}"
+            enc=load_or_create_rsa(Path(self.temp.name)/worker_id/"enc")
+            sign=load_or_create_signing(Path(self.temp.name)/worker_id/"sign")
+            device=load_or_create_signing(Path(self.temp.name)/worker_id/"device")
+            reg={"worker_id":worker_id,"encryption_public_key":public_pem(enc.public_key()),
+                 "signing_public_key":public_pem(sign.public_key()),"device_public_key":public_pem(device.public_key())}
+            reg["proof"]=b64(sign.sign(canonical_json(reg)))
+            reg["device_proof"]=b64(device.sign(canonical_json({"role":"worker","identity_id":worker_id,"device_public_key":reg["device_public_key"]})))
+            with self.coord.connect() as db:
+                if index<5:
+                    self.coord.register_worker(db,reg,source_ip="rate-test-ip")
+                else:
+                    with self.assertRaises(ApiError) as caught:
+                        self.coord.register_worker(db,reg,source_ip="rate-test-ip")
+                    self.assertEqual(caught.exception.status,429)
+
+    def test_forged_request_signature_is_rejected(self):
+        headers = auth_headers("GET", "/v1/workers", b"", "client", self.owner, self.client_sign)
+        headers["X-VAI-Signature"] = b64(b"x" * 64)
+        with self.assertRaises(ApiError) as caught:
+            self.coord.authorize("GET", "/v1/workers", headers, b"")
+        self.assertEqual(caught.exception.status, 401)
+        self.assertIn("signature", caught.exception.message)
+
+    def test_audit_mismatch_refunds_and_decreases_reputation(self):
+        status, accepted = self._create_task("audit-mismatch")
+        self.assertTrue(accepted["audit_required"])
+        with self.coord.connect() as db:
+            self.assertEqual(self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", "worker-a", "a" * 64))[0], 202)
+        with self.coord.connect() as db:
+            code, result = self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", "worker-b", "b" * 64))
+            self.assertEqual(code, 200)
+            self.assertEqual(result["status"], "rejected")
+        with self.coord.connect() as db:
+            balances = {r["account_id"]: r["balance"] for r in db.execute("SELECT account_id,balance FROM accounts")}
+            reputations = {r["worker_id"]: r["reputation"] for r in db.execute("SELECT worker_id,reputation FROM workers")}
+            task_status = db.execute("SELECT status FROM tasks WHERE task_id=?", ("audit-mismatch",)).fetchone()[0]
+        self.assertEqual(task_status, "rejected")
+        self.assertEqual(balances[self.owner], 20)
+        self.assertLess(reputations["worker-a"], 1.0)
+        self.assertLess(reputations["worker-b"], 1.0)
+
+    def test_unsupported_privacy_mode_fails_closed_before_escrow(self):
+        for task_id, mode in (("tee-request", "tee"), ("confidential", "confidential")):
+            with self.assertRaises(ApiError) as caught:
+                self._create_task(task_id, privacy_mode=mode)
+            self.assertEqual(caught.exception.status, 422)
+        with self.coord.connect() as db:
+            balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (self.owner,)).fetchone()[0]
+            tasks = db.execute("SELECT COUNT(*) FROM tasks WHERE task_id IN ('tee-request','confidential')").fetchone()[0]
+        self.assertEqual(balance, 20)
+        self.assertEqual(tasks, 0)
+
+    def test_remote_points_cannot_be_minted_without_completed_task(self):
+        with self.coord.connect() as db:
+            with self.assertRaises(ApiError) as caught:
+                self.coord.accept_federated_credit(db,{"task_id":"fake-task","worker_id":"worker-a","amount":1},"coord-peer")
+            self.assertEqual(caught.exception.status,403)
+            balance=db.execute("SELECT balance FROM accounts WHERE account_id='worker-a'").fetchone()[0]
+        self.assertEqual(balance,0)
+
+    def test_escrow_timeout_refunds_once_and_persists(self):
+        self._create_task("expires")
+        with self.coord.connect() as db:
+            db.execute("UPDATE tasks SET deadline=? WHERE task_id=?", (time.time() - 1, "expires"))
+            self.assertEqual(self.coord.expire_tasks(db), 1)
+        with self.coord.connect() as db:
+            balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (self.owner,)).fetchone()[0]
+            status = db.execute("SELECT status FROM tasks WHERE task_id=?", ("expires",)).fetchone()[0]
+            self.assertEqual(self.coord.expire_tasks(db), 0)
+        self.assertEqual(balance, 20)
+        self.assertEqual(status, "expired")
+        restarted = Coordinator(Path(self.temp.name) / "coordinator.sqlite3", Path(self.temp.name) / "keys", True, 1.0, 3600)
+        with restarted.connect() as db:
+            restored = db.execute("SELECT balance FROM accounts WHERE account_id=?", (self.owner,)).fetchone()[0]
+        self.assertEqual(restored, 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
