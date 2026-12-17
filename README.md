@@ -83,8 +83,8 @@ Coordinator seeds/peer 配置文件每行必须含 URL、协调器 ID 与 Ed2551
 
 ## 隐私、安全和故障边界
 
-- **P1 `worker-visible`**：CLI 每次提交必须显式指定。任务通过 RSA-OAEP 封装 AES-256-GCM 密钥，保护传输和存储；默认每任务三方多数执行。长提示词可客户端切片，片段由不重叠的 Worker 组处理，单个 Worker 在一次请求中最多看到一个片段；至少需要 `3 × 片段数` 个不同在线 Worker。使用 `--redact-sensitive` 可本地替换常见邮箱、电话和部分 token 并在本地结果中还原，但这不是通用 DLP，需人工检查。
-- **P2 `tee` / `confidential`**：当前没有可用硬件执行 provider；在任务托管前失败关闭，不静默降级。新增的 X.509 证明校验器可验证配置根证书链、measurement 白名单、nonce 和时效，但尚未接入任务执行，也没有厂商信任根；模拟证明只用于测试，不能当作 TEE。可运行 `PYTHONPATH=src python scripts/demo_attestation.py` 查看明确标注的模拟校验流程。
+- **P1 `worker-visible`**：CLI 每次提交必须显式指定。任务通过 RSA-OAEP 封装 AES-256-GCM 密钥，保护传输和存储；默认每任务三方多数执行。长提示词可客户端切片，片段由不重叠的 Worker 组处理，单个 Worker 在一次请求中最多看到一个片段；至少需要 `3 × 片段数` 个不同在线 Worker。使用 `--redact-sensitive` 可本地替换常见邮箱、电话、格式化身份证号、Luhn 银行卡号及部分地址/密钥格式并在本地还原；固定测试样例漏检率为 20%（仅该 10 条 fixture），这不是通用 DLP，必须人工检查。分片结果在客户端本地保序合并，可选 loopback Ollama 做语义合成，绝不上传合并内容。
+- **P2 `confidential`**：证明校验已接入任务准入；只派给本地具有新鲜有效 attestation 且 measurement 在白名单内的 Worker。**这只证明准入检查，不提供 enclave 执行**：当前 Worker 对真实 confidential 任务在解密前失败关闭，可能超时退款。真实厂商 quote/root/revocation 和 enclave executor 尚未实现。模拟证明必须在 loopback+开发 faucet 下明确开启，Worker 也要单独 opt-in；演示无硬件保护。`tee` mode 仍拒绝。`scripts/demo_attestation.py` 仅演示校验，不等于 TEE。
 - 隐私档位中各角色可见内容矩阵见 [`docs/user-guide.md`](docs/user-guide.md)。多数结果只证明摘要一致，不能证明语义正确或抵御串谋。
 - 协调器对已固定 peer 的请求进行 Ed25519 签名互认；节点/客户端 API 请求使用 Ed25519 签名、时间戳和 nonce。TLS 仍必须用于公网传输。公钥引导 endpoint 只用于指纹核验。
 - 每协调器单独维护 SQLite 点数账户及签名哈希链；ledger summary 交换不是全局共识。配置的 peer 可镜像任务并靠 outbox 最终重试；home 协调器长期/永久丢失、网络分区自动选主、拜占庭容错和自动余额迁移均不保证。
@@ -97,7 +97,7 @@ Coordinator seeds/peer 配置文件每行必须含 URL、协调器 ID 与 Ed2551
 PYTHONPATH=src ./scripts/demo_three_nodes.sh
 ```
 
-该演示启动一个协调器和三个本地节点，运行抽查、结算和重启余额验证。需要 Ollama 时先准备模型，再设置 `OLLAMA_MODEL=qwen2.5:3b`。普通模式使用标记为 placeholder 的结果，不伪装成真实模型推理。
+该演示启动一个协调器和三个本地节点，运行三方结算和重启余额验证。由于本机进程都来自同一 loopback IP，脚本显式使用 `--allow-shared-ip-demo` 绕过 IP 分组约束；这仅是本地流程演示，不代表独立网络节点或抗串谋验证。需要 Ollama 时先准备模型，再设置 `OLLAMA_MODEL=qwen2.5:3b`。普通模式使用标记为 placeholder 的结果，不伪装成真实模型推理。
 
 ## 版本、测试与开发
 

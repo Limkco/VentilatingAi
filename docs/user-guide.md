@@ -50,7 +50,9 @@ python -m ventilating_ai.client --seeds-file "$SEEDS" ask \
   --prompt "用简单例子说明什么是联邦计算。"
 ```
 
-较长文本可设置 `--chunk-size 2000`；默认上限为每片 4000 个字符。客户端会先切片并给每片保留不重叠的三个 Worker，只有当在线 Worker 数量至少为 `片段数 × 3` 才会发送；节点不足时会在传输前停止。可选 `--redact-sensitive` 在本机遮盖常见邮箱、电话和部分 API token，并在收到结果后本机还原占位符。它不是通用敏感信息识别器，请检查覆盖结果。每片结果会分别返回在 `chunks` 数组中，不做跨片语义合并。
+较长文本可设置 `--chunk-size 2000`；默认上限为每片 4000 个字符。客户端会先切片并给每片保留不重叠的三个 Worker，只有当在线 Worker 数量至少为 `片段数 × 3` 才会发送；节点不足时会在传输前停止。可选 `--redact-sensitive` 在本机遮盖常见邮箱、电话、格式化身份证号、通过 Luhn 检查的银行卡号、部分中文/美国地址和若干密钥格式，收到结果后再本机还原。它不是通用 DLP：本仓库的 10 条人工样例有 2 条明确漏检（20% fixture 漏检率，仅描述这组样例，不代表真实总体漏检率）。地址变体、非 Luhn 账号、混淆写法、姓名和业务秘密仍可能漏掉，发送前必须检查原文/掩码结果。
+
+多片结果由客户端本地合并：默认是保序拼接并去除完全重复段落，不补充推断；可选 `--merge-local-model MODEL` 使用本机 Ollama 做语义合并，连接仅允许 loopback 地址。Ollama 不可用时退回本地规则；`chunks` 中仍保留逐片结果。不会把合并 prompt 发给 Coordinator 或 Worker。
 
 CLI 会在本机加密输入，签名任务，验证 Worker 签名并在本机解密结果；完成后会尝试自动读取余额和信誉。也可以单独查看账户或任务状态：
 
@@ -76,9 +78,13 @@ python -m ventilating_ai.client --seeds-file "$SEEDS" status TASK_ID --owner ali
 | 档位/模式 | 请求者（客户端） | 执行 Worker | Coordinator / Federation peer | 当前能力与边界 |
 |---|---|---|---|---|
 | P0 本地执行 | 完整输入与输出 | 无远端 Worker | 无任务提交 | 不是当前 CLI 的推理路径；可在自有设备本地运行模型。 |
-| P1 `worker-visible`，默认三方多数 | 完整原文、所有分片和结果；可选择本地掩码并在本地还原 | 每个 Worker 只收到分配给它的单个片段；同一请求中客户端不重用 Worker。该片段执行时对该 Worker 可见；每片通常有 3 个独立副本 | 输入信封是密文，但可见任务/用户/Worker/时序/片段数量等元数据；不能解密任务内容 | 可用。依赖用户端切片和三 Worker 多数结果摘要；不是计算时保密。开启敏感字段掩码后，仅识别常见邮箱、电话和部分 API token，不能保证捕获任意敏感信息。 |
-| P2 TEE 执行 | 完整输入与输出 | 若将来真实硬件/软件栈落地，设计目标是仅 TEE enclave 获得明文 | 元数据可见；不应获得任务明文 | **尚未提供 TEE 执行。** 新增的证明验证器可检查证书链、挑战 nonce、时效和 measurement 白名单，但未接入任务准入，也未绑定真实厂商根证书。 |
-| 模拟 Attestation | 测试输入/结果 | 测试软件密钥签名的模拟证明，不代表 enclave | 测试环境可见测试数据 | 仅验证代码路径；证明必须显式标记 `simulated`，验证器生产默认拒绝。它不构成 P2，也不提供隐私。 |
+| P1 `worker-visible`，默认三方多数 | 完整原文、所有分片和结果；可选择本地掩码并在本地还原 | 每个 Worker 只收到分配给它的单个片段；同一请求中客户端不重用 Worker。该片段执行时对该 Worker 可见；每片通常有 3 个独立副本 | 输入信封是密文，但可见任务/用户/Worker/时序/片段数量等元数据；不能解密任务内容 | 可用。依赖用户端切片和三 Worker 多数结果摘要；不是计算时保密。开启敏感字段掩码后，使用启发式模式识别邮箱、电话、格式化身份证号、Luhn 银行卡和部分地址/密钥，仍不能保证捕获任意敏感信息。 |
+| P2 `confidential` 准入 | 完整输入与输出 | Coordinator 只会将任务分配给至少三个本地、持有新鲜且通过信任根/measurement 校验、设备/IP 组互异的 Worker；但本版本没有硬件 enclave 执行 provider，Worker 会在解密前拒绝真实 confidential 任务，因此不能完成真实 P2 推理 | 元数据可见；不应获得任务明文 | 证明检查已接入任务准入和领取时复核。真实 TEE 执行仍未实现；任务可能等待超时并退款。 |
+| 模拟 Attestation | 明确标记的演示输入/输出 | 仅在 Coordinator loopback + 开发 faucet + 模拟证明开关，以及 Worker `--allow-simulated-confidential-execution` 同时显式打开时，普通进程会模拟继续；无硬件保护 | 演示环境可见元数据 | 只验证流程，不是 P2。生产默认拒绝模拟证明；演示会打印醒目警告。 |
+
+Worker 可配置 `--attestation-provider /trusted/path/provider`：Coordinator 通过签名 API 发挑战 nonce，Worker 将 `{worker_id, nonce}` JSON 交给该可信本地程序，程序在 stdout 返回包含证书链与签名的 proof JSON；Worker 每分钟刷新一次短期证明。Coordinator 需要 `--attestation-roots /path/roots.pem` 与 `--allowed-measurements-file /path/measurements.txt`；没有匹配根证书/测量值时 confidential 任务不会入队。真实硬件厂商 quote adapter、受保护密钥释放和可信 enclave 执行器才可能构成实际 TEE 路径；当前仓库没有这些执行组件。
+
+Federation peer 的 IP 组标签以 HMAC 形式传播。要跨协调器识别相同 IP，所有 peer 必须通过可信渠道配置同一个 `--admission-group-key-file` 密钥；未配置时每个 Coordinator 只准确检查本地 IP，同设备指纹仍随 peer snapshot 传播。共享密钥需妥善保管/轮换。`--allow-shared-ip-demo` 仅用于 loopback 开发演示，会绕过 IP 分组检查，禁止用于联网或生产。
 
 公网 TLS 仍必需。即使应用层逻辑删除，WAL、备份、快照或 SSD 写放大也意味着不能承诺物理擦除。默认多数仅对密文结果 digest 做比对，不能抵御 Worker 串谋、同模型共因错误或证明答案正确。
 
@@ -88,7 +94,7 @@ python -m ventilating_ai.client --seeds-file "$SEEDS" status TASK_ID --owner ali
 
 **没有可用 Worker / 容量已满（HTTP 409 或 429）怎么办？** 用 `workers` 检查在线节点；Worker 心跳过期、并发容量或每小时额度都可能导致暂时无法接单。减少并发或稍后重试。
 
-**为什么 `tee` / `confidential` 失败？** 这两个档位尚未实现。任务不会静默降级，也不会在托管前扣点。
+**为什么 `tee` / `confidential` 失败？** `tee` 仍不支持。`confidential` 只会选用本地持有新鲜有效证明的 Worker；未配置 roots/measurement allowlist 或证明不匹配时失败关闭。即使准入通过，当前无 TEE 执行器，Worker 会在解密前拒绝真实 confidential 任务，通常最终超时退款；不会静默降级。模拟例外仅限显式 loopback 演示。
 
 **协调器指纹或签名验证失败怎么办？** 不要跳过或忽略。检查管理员提供的 URL、ID 和 SHA-256 指纹是否通过独立可信渠道核对，并确认系统时间正确。
 

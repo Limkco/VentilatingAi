@@ -27,8 +27,41 @@ class ClientPrivacyTests(unittest.TestCase):
         groups=partition_worker_groups(workers,2,3)
         self.assertEqual([[w["worker_id"] for w in group] for group in groups],
                          [["node-0","node-1","node-2"],["node-3","node-4","node-5"]])
-        with self.assertRaisesRegex(ValueError,"need 6 distinct"):
+        with self.assertRaisesRegex(ValueError,"unique devices"):
             partition_worker_groups(workers[:5],2,3)
+
+    def test_worker_grouping_rejects_same_device_or_ip(self):
+        workers=[{"worker_id":"a","device_fingerprint":"dev-a","network_group":"net-1"},
+                 {"worker_id":"b","device_fingerprint":"dev-b","network_group":"net-1"},
+                 {"worker_id":"c","device_fingerprint":"dev-c","network_group":"net-2"},
+                 {"worker_id":"d","device_fingerprint":"dev-a","network_group":"net-3"},
+                 {"worker_id":"e","device_fingerprint":"dev-e","network_group":"net-3"}]
+        groups=partition_worker_groups(workers,1,3)
+        self.assertEqual({w["worker_id"] for w in groups[0]},{"a","c","e"})
+        self.assertEqual(len({w["network_group"] for w in groups[0]}),3)
+        self.assertEqual(len({w["device_fingerprint"] for w in groups[0]}),3)
+        with self.assertRaisesRegex(ValueError,"unique devices"):
+            partition_worker_groups(workers,2,3)
+
+    def test_redaction_fixture_recall_and_known_miss_rate(self):
+        known_sensitive=[
+            "邮箱 ada@example.com",
+            "电话 +1 (202) 555-0199",
+            "身份证 11010519491231002X",
+            "银行卡 4111111111111111",
+            "地址 北京市朝阳区建国路88号",
+            "地址 1600 Pennsylvania Ave",
+            "api_key=abcdefghijk12345",
+            "密钥 -----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIVATE KEY-----",
+        ]
+        caught=sum(bool(redact_sensitive(value)[1]) for value in known_sensitive)
+        recall=caught/len(known_sensitive)
+        self.assertEqual(recall,1.0)
+        known_misses=["邮箱 ada [at] example dot com", "银行卡 1234567890123456"]
+        false_negatives=sum(not bool(redact_sensitive(value)[1]) for value in known_misses)
+        miss_rate=false_negatives/(len(known_sensitive)+len(known_misses))
+        self.assertEqual(miss_rate,0.2)  # 2 known misses in this 10-string fixture only
+        # Fixture rate is not a general-world leakage estimate or assurance bound.
 
     def test_invalid_chunk_size_rejected(self):
         with self.assertRaises(ValueError):

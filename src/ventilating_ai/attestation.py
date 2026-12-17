@@ -6,6 +6,7 @@ vendor. Simulated proofs are explicitly marked and are never accepted by default
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from typing import Iterable
@@ -31,12 +32,15 @@ class AttestationResult:
     signer_subject: str
 
 
-def _load_certificates(values: Iterable[str | bytes]) -> list[x509.Certificate]:
+def load_pem_certificates(values: Iterable[str | bytes]) -> list[x509.Certificate]:
     certs = []
     for value in values:
         raw = value.encode("ascii") if isinstance(value, str) else value
+        blocks = re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", raw, re.DOTALL)
+        if not blocks:
+            raise AttestationError("invalid PEM certificate in attestation chain")
         try:
-            certs.append(x509.load_pem_x509_certificate(raw))
+            certs.extend(x509.load_pem_x509_certificate(block) for block in blocks)
         except ValueError as exc:
             raise AttestationError("invalid PEM certificate in attestation chain") from exc
     return certs
@@ -102,8 +106,8 @@ def verify_attestation(
     chain_pem = proof.get("chain")
     if not isinstance(chain_pem, list) or not chain_pem:
         raise AttestationError("attestation certificate chain is missing")
-    chain = _load_certificates(chain_pem)
-    roots = _load_certificates(trusted_roots)
+    chain = load_pem_certificates(chain_pem)
+    roots = load_pem_certificates(trusted_roots)
     if not roots:
         raise AttestationError("no attestation trust roots configured")
 

@@ -18,6 +18,7 @@ from .crypto import (
 from .http_client import ApiClientError, request_json
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 from .privacy import chunk_text, partition_worker_groups, redact_sensitive, restore_sensitive
+from .chunk_merge import merge_chunk_results
 
 
 def coordinator_entries(args):
@@ -87,8 +88,8 @@ def friendly_api_error(exc):
         return "当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
     if "HTTP 401" in text or "fingerprint" in text.lower():
         return "身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
-    if "HTTP 409" in text and ("capacity" in text.lower() or "eligible" in text.lower()):
-        return "当前没有可接单节点：节点可能离线或已达并发/每小时额度，请稍后重试。"
+    if "HTTP 409" in text and any(marker in text.lower() for marker in ("capacity","eligible","attestation","distinct devices","network addresses")):
+        return "当前没有满足隐私与独立性要求的节点：检查在线数量、attestation 证明、不同设备/IP 组和容量后重试。"
     if "HTTP 409" in text:
         return "请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
     if "urlopen" in text.lower() or "connection" in text.lower() or "timed out" in text.lower():
@@ -199,7 +200,15 @@ def command_ask(args, encryption_key, signing_key, identity):
                                             chunk, index, len(chunks), base_url, worker_groups[index-1])
         results.append(_restore_result(result, mapping))
         assigned.update(accepted.get("assigned_workers", []))
-    final_result = results[0] if len(results) == 1 else {"chunks": results, "chunk_count": len(results)}
+    if len(results)==1:
+        final_result=results[0]
+    else:
+        merged=merge_chunk_results(results,local_model=args.merge_local_model,
+                                   local_model_url=args.merge_ollama_url,timeout=args.merge_timeout)
+        final_result={"merged":merged,"chunks":results,"chunk_count":len(results)}
+        print(f"Chunk merge: {merged['merge_method']} (runs on this client only).")
+        if merged.get("merge_fallback"):
+            print("Local merge model unavailable; used deterministic ordered rules.")
     print("Result:")
     print(json.dumps(final_result, ensure_ascii=False, indent=2))
     print("Signature: verified; each chunk result decrypted locally")
@@ -246,10 +255,13 @@ def main():
     ask.add_argument("--owner", default="alice")
     ask.add_argument("--prompt", required=True)
     ask.add_argument("--privacy-mode", choices=("worker-visible", "tee", "confidential"), required=True,
-                     help="must be explicit; tee/confidential fail closed until P2 is implemented")
+                     help="must be explicit; tee is rejected, confidential requires fresh trusted attestation and currently fails before Worker decryption without a TEE runtime")
     ask.add_argument("--timeout", type=float, default=600)
     ask.add_argument("--chunk-size", type=int, default=4000, help="split long prompts into client-side pieces of at most this many characters")
-    ask.add_argument("--redact-sensitive", action="store_true", help="mask common email/phone/API-key patterns locally and restore exact matches in results")
+    ask.add_argument("--redact-sensitive", action="store_true", help="mask common email/phone/ID/card/address/secret patterns locally; heuristics can miss sensitive data")
+    ask.add_argument("--merge-local-model",help="optional local Ollama model for chunk synthesis; requests are restricted to loopback")
+    ask.add_argument("--merge-ollama-url",default="http://127.0.0.1:11434",help="loopback Ollama URL for local-only chunk synthesis")
+    ask.add_argument("--merge-timeout",type=float,default=120)
     ask.add_argument("--poll-interval", type=float, default=0.4)
 
     status = sub.add_parser("status", help="show task status")

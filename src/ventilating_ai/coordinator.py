@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
+import os
 import random
 import secrets
 import sqlite3
@@ -14,6 +17,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import NoEncryption, PrivateFormat
 
 from .crypto import (
     b64, canonical_json, digest, load_ed25519_public, load_or_create_signing,
@@ -21,17 +26,20 @@ from .crypto import (
 )
 from .federation import (FederationError, load_or_create_federation_key, post_json,
                          public_key_fingerprint, read_seed_entries, verify_federation_request)
+from .attestation import AttestationError, verify_attestation, load_pem_certificates
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS workers (
  worker_id TEXT PRIMARY KEY, encryption_public_key TEXT NOT NULL,
- signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 0.0
+ signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 0.0,
+ registration_ip TEXT NOT NULL DEFAULT '', device_fingerprint TEXT NOT NULL DEFAULT '',
+ attested_until REAL, attestation_measurement TEXT, attestation_simulated INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS remote_workers (
  worker_id TEXT PRIMARY KEY, home_coord_id TEXT NOT NULL, home_coord_url TEXT NOT NULL,
  encryption_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL,
- reputation REAL NOT NULL DEFAULT 0.0
+ reputation REAL NOT NULL DEFAULT 0.0, device_fingerprint TEXT NOT NULL DEFAULT '', network_group TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS peer_summaries (
  peer_id TEXT PRIMARY KEY, ledger_seq INTEGER NOT NULL, ledger_hash TEXT NOT NULL, seen_at REAL NOT NULL
@@ -94,6 +102,9 @@ CREATE TABLE IF NOT EXISTS identity_bindings (
 CREATE TABLE IF NOT EXISTS registration_attempts (
  source_ip TEXT NOT NULL, role TEXT NOT NULL, identity_id TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS attestation_challenges (
+ worker_id TEXT PRIMARY KEY, nonce TEXT NOT NULL UNIQUE, issued_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -102,10 +113,29 @@ class ApiError(Exception):
         self.status, self.message = status, message
 
 
+def select_independent_workers(candidates, workloads, needed, randomizer=None):
+    """Randomly break equal-load ties, then choose workers with unique device/IP groups."""
+    candidates=list(candidates)
+    (randomizer or secrets.SystemRandom()).shuffle(candidates)
+    candidates.sort(key=lambda candidate:workloads.get(candidate["worker_id"],0))
+    selected=[]; devices=set(); networks=set()
+    for candidate in candidates:
+        device=candidate.get("device_group") or candidate["worker_id"]
+        network=candidate.get("network_group") or candidate["worker_id"]
+        if device in devices or network in networks:
+            continue
+        selected.append(candidate); devices.add(device); networks.add(network)
+        if len(selected)>=needed:
+            break
+    return selected
+
+
 class Coordinator:
     def __init__(self, database: Path, data_dir: Path, allow_dev_faucet=False,
                  audit_probability=1.0, task_timeout=300, coordinator_id="coord-local",
-                 public_url="http://127.0.0.1:8787", peers=None, peer_fingerprints=None, peer_ids_by_url=None):
+                 public_url="http://127.0.0.1:8787", peers=None, peer_fingerprints=None, peer_ids_by_url=None,
+                 attestation_roots=None, allowed_measurements=None, allow_simulated_attestation=False,
+                 admission_group_key=None, allow_shared_ip_demo=False):
         database.parent.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.database = database
@@ -118,8 +148,16 @@ class Coordinator:
         self.peer_fingerprints = dict(peer_fingerprints or {})
         self.peer_ids_by_url = {url.rstrip("/"):peer_id for url,peer_id in (peer_ids_by_url or {}).items()}
         self.peer_urls_by_id = {peer_id:url for url,peer_id in self.peer_ids_by_url.items()}
+        self.attestation_roots = list(attestation_roots or [])
+        self.allowed_measurements = set(allowed_measurements or [])
+        self.allow_simulated_attestation = bool(allow_simulated_attestation)
+        self.admission_group_key = admission_group_key.encode("utf-8") if isinstance(admission_group_key,str) else admission_group_key
+        if self.admission_group_key is not None and len(self.admission_group_key)<32:
+            raise ValueError("admission group key must contain at least 32 bytes")
+        self.allow_shared_ip_demo = bool(allow_shared_ip_demo)
         self.federation_key = load_or_create_federation_key(data_dir)
         self.federation_fingerprint = public_key_fingerprint(public_pem(self.federation_key.public_key()))
+        self.local_group_key=self.federation_key.private_bytes(serialization.Encoding.Raw,PrivateFormat.Raw,NoEncryption())
         self.lock = threading.RLock()
         self.ledger_key = load_or_create_signing(data_dir / "ledger-key")
         with self.connect() as db:
@@ -149,6 +187,17 @@ class Coordinator:
         foreign_columns = {r[1] for r in db.execute("PRAGMA table_info(foreign_tasks)")}
         if "completed_at" not in foreign_columns:
             db.execute("ALTER TABLE foreign_tasks ADD COLUMN completed_at REAL")
+        worker_columns={r[1] for r in db.execute("PRAGMA table_info(workers)")}
+        for name,declaration in (("registration_ip","TEXT NOT NULL DEFAULT ''"),
+                                 ("device_fingerprint","TEXT NOT NULL DEFAULT ''"),
+                                 ("attested_until","REAL"),("attestation_measurement","TEXT"),
+                                 ("attestation_simulated","INTEGER NOT NULL DEFAULT 0")):
+            if name not in worker_columns: db.execute(f"ALTER TABLE workers ADD COLUMN {name} {declaration}")
+        db.execute("UPDATE workers SET device_fingerprint=COALESCE((SELECT device_fingerprint FROM identity_bindings WHERE role='worker' AND identity_id=workers.worker_id),'') WHERE device_fingerprint=''")
+        remote_columns={r[1] for r in db.execute("PRAGMA table_info(remote_workers)")}
+        for name,declaration in (("device_fingerprint","TEXT NOT NULL DEFAULT ''"),
+                                 ("network_group","TEXT NOT NULL DEFAULT ''")):
+            if name not in remote_columns: db.execute(f"ALTER TABLE remote_workers ADD COLUMN {name} {declaration}")
         # Legacy identities that never completed work must not inherit the old default reputation.
         for row in db.execute("SELECT worker_id FROM workers").fetchall():
             completed=db.execute("SELECT 1 FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status='complete' LIMIT 1",(row[0],)).fetchone()
@@ -170,8 +219,22 @@ class Coordinator:
     def ensure_account(db, account_id):
         db.execute("INSERT OR IGNORE INTO accounts(account_id,balance) VALUES(?,0)", (account_id,))
 
+    def network_group(self, source_ip, shared=False):
+        if not source_ip:
+            return ""
+        key=self.admission_group_key
+        if key is None:
+            if shared:
+                return ""  # cross-coordinator matching needs a common, out-of-band key
+            key=self.local_group_key
+        return hmac.new(key, source_ip.encode("utf-8"), hashlib.sha256).hexdigest()
+
     def local_snapshot(self, db):
-        workers = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen FROM workers WHERE last_seen>?", (time.time()-30,))]
+        workers=[]
+        for row in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?", (time.time()-30,)):
+            item=dict(row)
+            item["network_group"]=self.network_group(item.pop("registration_ip", ""),shared=True)
+            workers.append(item)
         ledger = db.execute("SELECT seq,event_hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
         return {"coordinator_id": self.coordinator_id, "coordinator_url": self.public_url,
                 "workers": workers, "ledger_seq": ledger["seq"] if ledger else 0,
@@ -217,9 +280,13 @@ class Coordinator:
                     raise ApiError(409, "worker ID collision across coordinators")
                 if local["last_seen"] > time.time()-30:
                     continue
-            reputation = float(item.get("reputation", 1.0))
-            db.execute("INSERT INTO remote_workers(worker_id,home_coord_id,home_coord_url,encryption_public_key,signing_public_key,last_seen,reputation) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET home_coord_id=excluded.home_coord_id,home_coord_url=excluded.home_coord_url,encryption_public_key=excluded.encryption_public_key,signing_public_key=excluded.signing_public_key,last_seen=excluded.last_seen,reputation=excluded.reputation",
-                       (worker_id, coordinator_id, coordinator_url.rstrip("/"), enc, signing, time.time(), reputation))
+            reputation = float(item.get("reputation", 0.0))
+            device_fingerprint=item.get("device_fingerprint", "")
+            network_group=item.get("network_group", "")
+            if not isinstance(device_fingerprint,str) or len(device_fingerprint)>256 or not isinstance(network_group,str) or len(network_group)>256:
+                raise ApiError(400,"invalid anti-collusion group labels in peer snapshot")
+            db.execute("INSERT INTO remote_workers(worker_id,home_coord_id,home_coord_url,encryption_public_key,signing_public_key,last_seen,reputation,device_fingerprint,network_group) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET home_coord_id=excluded.home_coord_id,home_coord_url=excluded.home_coord_url,encryption_public_key=excluded.encryption_public_key,signing_public_key=excluded.signing_public_key,last_seen=excluded.last_seen,reputation=excluded.reputation,device_fingerprint=excluded.device_fingerprint,network_group=excluded.network_group",
+                       (worker_id, coordinator_id, coordinator_url.rstrip("/"), enc, signing, time.time(), reputation, device_fingerprint, network_group))
         ledger_seq = body.get("ledger_seq", 0); ledger_hash = body.get("ledger_hash", "0" * 64)
         if not isinstance(ledger_seq, int) or not isinstance(ledger_hash, str):
             raise ApiError(400, "invalid peer ledger summary")
@@ -301,13 +368,21 @@ class Coordinator:
         existing_client=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
         if existing_client and (existing_client["encryption_public_key"]!=declaration["client_public_key"] or existing_client["signing_public_key"]!=signing):
             raise ApiError(409,"client identity key collision in federation")
-        db.execute("INSERT OR IGNORE INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?)",
-                   (owner,declaration["client_public_key"],signing,time.time()))
+        seen_worker_ids=set(); seen_devices=set(); seen_networks=set(); hosted_workers=[]
         for item in assignments:
             worker_id=self._id(item.get("worker_id"),"worker_id")
-            hosted=db.execute("SELECT reputation FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+            hosted=db.execute("SELECT reputation,device_fingerprint,registration_ip FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
             if not hosted:
                 raise ApiError(404,"dispatch names a worker not hosted by this coordinator")
+            device=hosted["device_fingerprint"] or worker_id
+            network=("demo:"+worker_id) if self.allow_shared_ip_demo else (self.network_group(hosted["registration_ip"]) if self.admission_group_key else (hosted["registration_ip"] or worker_id))
+            if worker_id in seen_worker_ids or device in seen_devices or network in seen_networks:
+                raise ApiError(409,"federated assignment contains same-device or same-IP workers")
+            seen_worker_ids.add(worker_id); seen_devices.add(device); seen_networks.add(network)
+            hosted_workers.append((item,worker_id,hosted))
+        db.execute("INSERT OR IGNORE INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?)",
+                   (owner,declaration["client_public_key"],signing,time.time()))
+        for item,worker_id,hosted in hosted_workers:
             if not self.worker_has_capacity(db,worker_id,hosted["reputation"]):
                 raise ApiError(429,"worker admission limit reached; retry after current work or the hourly quota")
             if declaration.get("envelopes",{}).get(worker_id)!=item.get("envelope"):
@@ -500,6 +575,26 @@ class Coordinator:
             db.execute("INSERT INTO identity_bindings(role,identity_id,device_fingerprint,registered_at) VALUES(?,?,?,?)",(role,identity_id,fingerprint,time.time()))
         return fingerprint
 
+    def accept_worker_attestation(self, db, worker_id, proof):
+        if not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+            raise ApiError(404,"worker is not registered")
+        if not self.attestation_roots or not self.allowed_measurements:
+            raise ApiError(403,"attestation roots and measurement allowlist are not configured")
+        challenge=db.execute("SELECT nonce,issued_at,consumed FROM attestation_challenges WHERE worker_id=?",(worker_id,)).fetchone()
+        if not challenge or challenge["consumed"] or time.time()-challenge["issued_at"]>120:
+            raise ApiError(401,"attestation challenge is missing, expired or already consumed")
+        try:
+            verified=verify_attestation(proof,self.attestation_roots,self.allowed_measurements,challenge["nonce"],
+                                        allow_simulated=self.allow_simulated_attestation,max_age_seconds=120)
+        except AttestationError as exc:
+            raise ApiError(401,f"worker attestation rejected: {exc}") from exc
+        db.execute("UPDATE attestation_challenges SET consumed=1 WHERE worker_id=?",(worker_id,))
+        db.execute("UPDATE workers SET attested_until=?,attestation_measurement=?,attestation_simulated=? WHERE worker_id=?",
+                   (time.time()+120,verified.measurement,int(verified.simulated),worker_id))
+        self.add_event(db,"worker_attested",{"worker_id":worker_id,"measurement":verified.measurement,"simulated":verified.simulated})
+        return 200,{"worker_id":worker_id,"attested":True,"measurement":verified.measurement,
+                    "simulated":verified.simulated,"valid_for_seconds":120}
+
     def register_worker(self, db, body, source_ip="local"):
         worker_id = self._id(body.get("worker_id"), "worker_id")
         enc, signing = body.get("encryption_public_key", ""), body.get("signing_public_key", "")
@@ -516,8 +611,8 @@ class Coordinator:
         existing = db.execute("SELECT encryption_public_key,signing_public_key FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
         if existing and (existing["encryption_public_key"] != enc or existing["signing_public_key"] != signing):
             raise ApiError(409, "worker key rotation is not supported; refusing key replacement")
-        db.execute("INSERT INTO workers(worker_id,encryption_public_key,signing_public_key,last_seen,reputation) VALUES(?,?,?,?,0.0) ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen",
-                   (worker_id, enc, signing, time.time()))
+        db.execute("INSERT INTO workers(worker_id,encryption_public_key,signing_public_key,last_seen,reputation,registration_ip,device_fingerprint) VALUES(?,?,?,?,0.0,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen,registration_ip=excluded.registration_ip,device_fingerprint=excluded.device_fingerprint",
+                   (worker_id, enc, signing, time.time(),source_ip,device_fingerprint))
         self.ensure_account(db, worker_id)
         self.add_event(db, "worker_registered", {"worker_id": worker_id,"device_fingerprint":device_fingerprint})
         return 200, {"worker_id": worker_id, "registered": True, "reputation":0.0 if not existing else None}
@@ -601,14 +696,27 @@ class Coordinator:
             if method == "GET" and path == "/v1/workers":
                 if role != "client": raise ApiError(403, "client signature required")
                 now = time.time()
-                local = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen FROM workers WHERE last_seen>?", (now-30,))]
+                local = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?", (now-30,))]
                 for item in local:
+                    registration_ip=item.pop("registration_ip","")
+                    item["network_group"]=("demo:"+item["worker_id"]) if self.allow_shared_ip_demo else (self.network_group(registration_ip) or item["worker_id"])
                     item["home_coord_id"] = self.coordinator_id
                     item["home_coord_url"] = self.public_url
-                remote = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?", (now-45,))]
+                remote = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,home_coord_id,home_coord_url,device_fingerprint,network_group FROM remote_workers WHERE last_seen>?", (now-45,))]
                 ids = {w["worker_id"] for w in local}
                 merged = local + [w for w in remote if w["worker_id"] not in ids]
                 return 200, {"workers": sorted(merged, key=lambda w: (-w["reputation"], w["worker_id"]))}
+            if method == "POST" and path == "/v1/workers/attestation/challenge":
+                if role!="node" or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(principal,)).fetchone():
+                    raise ApiError(403,"registered worker identity required")
+                nonce=secrets.token_urlsafe(32)
+                db.execute("INSERT INTO attestation_challenges(worker_id,nonce,issued_at,consumed) VALUES(?,?,?,0) ON CONFLICT(worker_id) DO UPDATE SET nonce=excluded.nonce,issued_at=excluded.issued_at,consumed=0",
+                           (principal,nonce,time.time()))
+                return 200,{"worker_id":principal,"nonce":nonce,"expires_in":120}
+            if method == "POST" and path == "/v1/workers/attestation":
+                if role!="node" or body.get("worker_id")!=principal:
+                    raise ApiError(403,"attestation signer must be the registered worker")
+                return self.accept_worker_attestation(db,principal,body.get("proof"))
             if method == "POST" and path == "/v1/workers/register":
                 return self.register_worker(db, body, source_ip)
             if method == "POST" and path == "/v1/clients/register":
@@ -616,7 +724,7 @@ class Coordinator:
             if method == "POST" and path == "/v1/workers/heartbeat":
                 worker_id = self._id(body.get("worker_id"), "worker_id")
                 if role != "node" or principal != worker_id: raise ApiError(403, "node identity mismatch")
-                changed = db.execute("UPDATE workers SET last_seen=? WHERE worker_id=?", (time.time(), worker_id)).rowcount
+                changed = db.execute("UPDATE workers SET last_seen=?,registration_ip=? WHERE worker_id=?", (time.time(),source_ip, worker_id)).rowcount
                 if not changed: raise ApiError(404, "worker is not registered")
                 return 200, {"worker_id": worker_id, "alive": True}
             if method == "POST" and path == "/v1/dev/grant":
@@ -675,7 +783,7 @@ class Coordinator:
                     return 200,response
                 if owner != row["owner_id"] or owner != principal: raise ApiError(403, "owner mismatch")
                 assignments = db.execute("SELECT worker_id,role,state,attempts,result_digest,worker_coord_url FROM task_workers WHERE task_id=? ORDER BY role", (task_id,)).fetchall()
-                response = {"task_id":task_id,"status":row["status"],"audit_required":bool(row["audit_required"]),"escrow":row["escrow"],"assignments":[dict(a) for a in assignments],"error":row["error"]}
+                response = {"task_id":task_id,"status":row["status"],"privacy_mode":row["privacy_mode"],"audit_required":bool(row["audit_required"]),"escrow":row["escrow"],"assignments":[dict(a) for a in assignments],"error":row["error"]}
                 if row["result_json"]: response["result"] = json.loads(row["result_json"])
                 return 200, response
             raise ApiError(404, "route not found")
@@ -698,8 +806,8 @@ class Coordinator:
         client_key = body.get("client_public_key", "")
         client_signing_key = body.get("client_signing_public_key", "")
         privacy_mode = body.get("privacy_mode")
-        if privacy_mode != "worker-visible":
-            raise ApiError(422, "confidential execution is unsupported; task rejected without downgrade")
+        if privacy_mode not in ("worker-visible","confidential"):
+            raise ApiError(422, "unsupported privacy mode; task rejected without downgrade")
         client = db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?", (owner,)).fetchone()
         if not client or client["encryption_public_key"] != client_key or client["signing_public_key"] != client_signing_key:
             raise ApiError(401, "task keys do not match registered client keys")
@@ -713,22 +821,41 @@ class Coordinator:
         if db.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone(): raise ApiError(409, "task_id already exists")
         now=time.time()
         candidates=[]
-        for row in db.execute("SELECT worker_id,reputation FROM workers WHERE last_seen>?",(now-30,)):
-            if row["worker_id"] in envelopes and self.worker_has_capacity(db,row["worker_id"],row["reputation"],now): candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,"home_coord_url":self.public_url})
-        for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?",(now-45,)):
-            if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}: candidates.append(dict(row))
-        if not candidates: raise ApiError(409,"no eligible online workers: check worker availability, envelopes, and admission capacity")
+        for row in db.execute("SELECT worker_id,reputation,registration_ip,device_fingerprint,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?",(now-30,)):
+            if row["worker_id"] not in envelopes or not self.worker_has_capacity(db,row["worker_id"],row["reputation"],now):
+                continue
+            if privacy_mode=="confidential" and (not row["attested_until"] or row["attested_until"]<=now or (row["attestation_simulated"] and not self.allow_simulated_attestation)):
+                continue
+            candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,
+                               "home_coord_url":self.public_url,"device_group":row["device_fingerprint"] or row["worker_id"],
+                               "network_group":("demo:"+row["worker_id"]) if self.allow_shared_ip_demo else (self.network_group(row["registration_ip"]) if self.admission_group_key else (row["registration_ip"] or row["worker_id"])),
+                               "attestation_measurement":row["attestation_measurement"],"attestation_simulated":bool(row["attestation_simulated"])})
+        if privacy_mode=="worker-visible":
+            for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url,device_fingerprint,network_group FROM remote_workers WHERE last_seen>?",(now-45,)):
+                if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}:
+                    candidates.append({**dict(row),"device_group":row["device_fingerprint"] or row["worker_id"],
+                                       "network_group":row["network_group"] or row["worker_id"],"attestation_simulated":False})
+        if not candidates:
+            if privacy_mode=="confidential":
+                raise ApiError(409,"no online worker has a fresh, trusted attestation for the requested measurement")
+            raise ApiError(409,"no eligible online workers: check worker availability, envelopes, and admission capacity")
         workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND (t.status IN ('pending','running') OR (t.status='complete' AND t.created_at>?))",(c["worker_id"],now-3600)).fetchone()[0] for c in candidates}
-        random.shuffle(candidates); candidates.sort(key=lambda c:workloads[c["worker_id"]])
-        if self.audit_probability >= 1.0 and len(candidates) < 3:
-            raise ApiError(409,"default majority verification requires three distinct online workers")
-        selected=[(candidates[0],"primary")]
-        audit=len(candidates)>1 and random.random()<self.audit_probability
         if self.audit_probability >= 1.0:
-            selected.extend((candidate, f"auditor_{index}") for index,candidate in enumerate(candidates[1:3],1))
+            chosen=select_independent_workers(candidates,workloads,3)
+            if len(chosen)<3:
+                raise ApiError(409,"default majority verification requires three workers on distinct devices and network addresses")
+            selected=[(chosen[0],"primary"),(chosen[1],"auditor_1"),(chosen[2],"auditor_2")]
             audit=True
-        elif audit:
-            selected.append((next(c for c in candidates if c["worker_id"]!=candidates[0]["worker_id"]),"auditor"))
+        else:
+            chosen=select_independent_workers(candidates,workloads,1)
+            if not chosen:
+                raise ApiError(409,"no independent eligible worker available")
+            selected=[(chosen[0],"primary")]
+            audit=False
+            if len(candidates)>1 and random.random()<self.audit_probability:
+                chosen_two=select_independent_workers(candidates,workloads,2)
+                if len(chosen_two)==2:
+                    selected.append((chosen_two[1],"auditor")); audit=True
         fee=len(selected)
         self.ensure_account(db,owner)
         balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(owner,)).fetchone()[0]
@@ -756,21 +883,24 @@ class Coordinator:
         replicas=self.replicate_task(db,task_id,body)
         if self.peers and replicas+dispatched_replicas<1:
             raise ApiError(503,"no peer acknowledged durable task replica; escrow transaction rolled back")
-        return 201,{"task_id":task_id,"status":"pending","fee":fee,"audit_required":audit,"assigned_workers":[c["worker_id"] for c,_ in selected],"assigned_coordinators":[c["home_coord_id"] for c,_ in selected],"deadline":deadline}
+        return 201,{"task_id":task_id,"status":"pending","fee":fee,"audit_required":audit,"privacy_mode":privacy_mode,
+                    "attestation_simulated":any(c.get("attestation_simulated",False) for c,_ in selected),
+                    "assigned_workers":[c["worker_id"] for c,_ in selected],"assigned_coordinators":[c["home_coord_id"] for c,_ in selected],"deadline":deadline}
 
     def claim_task(self, db, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
         worker=db.execute("SELECT worker_id FROM workers WHERE worker_id=? AND last_seen>?",(worker_id,time.time()-30)).fetchone()
         if not worker: raise ApiError(403,"worker is not registered or heartbeat expired")
-        row=db.execute("SELECT tw.task_id,tw.role,tw.envelope_json,t.client_public_key FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running') AND (tw.state='queued' OR (tw.state='leased' AND tw.lease_until<?)) ORDER BY t.created_at LIMIT 1",(worker_id,time.time())).fetchone()
+        now=time.time()
+        row=db.execute("SELECT tw.task_id,tw.role,tw.envelope_json,t.client_public_key,t.privacy_mode,w.attested_until,w.attestation_measurement,w.attestation_simulated FROM task_workers tw JOIN tasks t USING(task_id) JOIN workers w ON w.worker_id=tw.worker_id WHERE tw.worker_id=? AND t.status IN ('pending','running') AND (tw.state='queued' OR (tw.state='leased' AND tw.lease_until<?)) AND (t.privacy_mode!='confidential' OR (w.attested_until>? AND (w.attestation_simulated=0 OR ?=1))) ORDER BY t.created_at LIMIT 1",(worker_id,now,now,int(self.allow_simulated_attestation))).fetchone()
         if row:
-            db.execute("UPDATE task_workers SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,row["task_id"],worker_id))
+            db.execute("UPDATE task_workers SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(now+300,row["task_id"],worker_id))
             db.execute("UPDATE tasks SET status='running' WHERE task_id=? AND status='pending'",(row["task_id"],))
-            return 200,{"task":{"task_id":row["task_id"],"worker_id":worker_id,"role":row["role"],"envelope":json.loads(row["envelope_json"]),"client_public_key":row["client_public_key"]}}
+            return 200,{"task":{"task_id":row["task_id"],"worker_id":worker_id,"role":row["role"],"envelope":json.loads(row["envelope_json"]),"client_public_key":row["client_public_key"],"privacy_mode":row["privacy_mode"],"attestation_simulated":bool(row["attestation_simulated"]),"attestation_measurement":row["attestation_measurement"]}}
         foreign = db.execute("SELECT task_id,role,envelope_json,client_public_key,deadline FROM foreign_tasks WHERE worker_id=? AND state IN ('queued','leased') AND deadline>? AND (state='queued' OR lease_until<?) ORDER BY rowid LIMIT 1",(worker_id,time.time(),time.time())).fetchone()
         if not foreign: return 200,{"task":None}
         db.execute("UPDATE foreign_tasks SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,foreign["task_id"],worker_id))
-        return 200,{"task":{"task_id":foreign["task_id"],"worker_id":worker_id,"role":foreign["role"],"envelope":json.loads(foreign["envelope_json"]),"client_public_key":foreign["client_public_key"]}}
+        return 200,{"task":{"task_id":foreign["task_id"],"worker_id":worker_id,"role":foreign["role"],"envelope":json.loads(foreign["envelope_json"]),"client_public_key":foreign["client_public_key"],"privacy_mode":"worker-visible","attestation_simulated":False}}
 
     def submit_foreign_result(self, db, task_id, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
@@ -957,10 +1087,17 @@ def main():
     parser.add_argument("--coordinator-id",default="coord-local"); parser.add_argument("--public-url")
     parser.add_argument("--peers-file",type=Path,help="lines: URL COORDINATOR_ID sha256:PUBLIC_KEY_FINGERPRINT")
     parser.add_argument("--show-federation-fingerprint",action="store_true",help="create/load coordinator key and print its SHA-256 fingerprint")
+    parser.add_argument("--attestation-roots",type=Path,help="PEM bundle of trusted attestation CA roots")
+    parser.add_argument("--allowed-measurements-file",type=Path,help="one SHA-256 measurement per line")
+    parser.add_argument("--allow-simulated-attestation",action="store_true",default=os.environ.get("VAI_ALLOW_SIMULATED_ATTESTATION","0")=="1",help="DANGER: explicit loopback-only demo mode; production rejects simulated proofs")
+    parser.add_argument("--admission-group-key-file",type=Path,help="shared secret file used by peers to compare pseudonymous worker IP groups")
+    parser.add_argument("--allow-shared-ip-demo",action="store_true",help="DANGER: loopback demo only; ignores shared-IP worker conflicts")
     args=parser.parse_args()
     if not 0<=args.audit_probability<=1: parser.error("--audit-probability must be between 0 and 1")
     if args.task_timeout<=0: parser.error("--task-timeout must be positive")
     if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert and --tls-key must be provided together")
+    if (args.allow_simulated_attestation or args.allow_shared_ip_demo) and (not args.allow_dev_faucet or args.host not in ("127.0.0.1","::1","localhost")):
+        parser.error("simulated attestation and shared-IP bypass require development faucet plus loopback bind")
     if args.show_federation_fingerprint:
         coordinator=Coordinator(args.db,args.data_dir,coordinator_id=args.coordinator_id)
         print(f"{coordinator.coordinator_id} sha256:{coordinator.federation_fingerprint}")
@@ -976,12 +1113,27 @@ def main():
         peer_ids_by_url={e.url:e.coordinator_id for e in entries}
     except (OSError,ValueError) as exc: parser.error(str(exc))
     public_url=args.public_url or f"http://127.0.0.1:{args.port}"
+    try:
+        roots=[]
+        if args.attestation_roots:
+            roots=[cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in load_pem_certificates([args.attestation_roots.read_bytes()])]
+        measurements=set()
+        if args.allowed_measurements_file:
+            measurements={line.strip() for line in args.allowed_measurements_file.read_text(encoding="utf-8").splitlines() if line.strip() and not line.lstrip().startswith("#")}
+        group_key=args.admission_group_key_file.read_bytes() if args.admission_group_key_file else None
+    except (OSError,AttestationError) as exc:
+        parser.error(f"invalid attestation/admission configuration: {exc}")
     coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
-                            args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url)
+                            args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url,
+                            roots,measurements,args.allow_simulated_attestation,group_key,args.allow_shared_ip_demo)
     if coordinator.allow_dev_faucet:
         print("\n!!! DANGER: DEVELOPMENT FAUCET ENABLED !!!\nSynthetic points can be minted. Never expose this coordinator as production. Disable with VAI_ALLOW_DEV_FAUCET=0.\n",flush=True)
     else:
         print("Development faucet disabled (production-safe default).",flush=True)
+    if coordinator.allow_simulated_attestation:
+        print("\n!!! SIMULATED ATTESTATION DEMO ENABLED: NOT TEE SECURITY !!!\n",flush=True)
+    if coordinator.allow_shared_ip_demo:
+        print("\n!!! SAME-IP ANTI-COLLUSION DISABLED FOR LOOPBACK DEMO ONLY !!!\n",flush=True)
     server=ThreadingHTTPServer((args.host,args.port),Handler); server.coordinator=coordinator
     scheme="http"
     if args.tls_cert:

@@ -15,6 +15,8 @@ services:
       - http://coordinator-a:8787
       - --peers-file
       - /app/deploy/runtime/coord-a-peers.txt
+      - --admission-group-key-file
+      - /app/deploy/runtime/admission-group.key
       - --db
       - /data/coordinator.sqlite3
       - --data-dir
@@ -47,6 +49,8 @@ services:
       - http://coordinator-b:8788
       - --peers-file
       - /app/deploy/runtime/coord-b-peers.txt
+      - --admission-group-key-file
+      - /app/deploy/runtime/admission-group.key
       - --db
       - /data/coordinator.sqlite3
       - --data-dir

@@ -3,12 +3,18 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ventilating_ai.coordinator import ApiError, Coordinator
+from ventilating_ai.coordinator import ApiError, Coordinator, select_independent_workers
 from ventilating_ai.crypto import (
     b64, canonical_json, digest, encrypt_for_worker, load_or_create_rsa,
     load_or_create_signing, public_pem,
 )
 from ventilating_ai.http_client import auth_headers
+
+
+class FixedShuffle:
+    def __init__(self, reverse=False): self.reverse=reverse
+    def shuffle(self, values):
+        if self.reverse: values.reverse()
 
 
 class CoordinatorSecurityTests(unittest.TestCase):
@@ -24,7 +30,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.client_sign_pub = public_pem(self.client_sign.public_key())
         self._register_client()
         self.workers = {}
-        for worker_id in ("worker-a", "worker-b", "worker-c"):
+        for worker_index,worker_id in enumerate(("worker-a", "worker-b", "worker-c")):
             enc = load_or_create_rsa(root / worker_id / "enc")
             sign = load_or_create_signing(root / worker_id / "sign")
             device = load_or_create_signing(root / worker_id / "device")
@@ -34,7 +40,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
             reg["proof"] = b64(sign.sign(canonical_json(reg)))
             reg["device_proof"] = b64(device.sign(canonical_json({"role":"worker","identity_id":worker_id,"device_public_key":reg["device_public_key"]})))
             with self.coord.connect() as db:
-                self.coord.register_worker(db, reg)
+                self.coord.register_worker(db, reg, source_ip=f"198.51.100.{worker_index+10}")
             self.workers[worker_id] = (enc, sign)
 
     def tearDown(self):
@@ -85,13 +91,37 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertEqual(caught.exception.status,409)
         self.assertIn("capacity",caught.exception.message)
 
+    def test_equal_load_worker_selection_is_randomized_and_independent(self):
+        candidates=[{"worker_id":f"worker-{i}","device_group":f"device-{i}","network_group":f"network-{i}"} for i in range(4)]
+        workloads={candidate["worker_id"]:0 for candidate in candidates}
+        forward=select_independent_workers(candidates,workloads,3,FixedShuffle())
+        reverse=select_independent_workers(candidates,workloads,3,FixedShuffle(reverse=True))
+        self.assertNotEqual({w["worker_id"] for w in forward},{w["worker_id"] for w in reverse})
+        self.assertEqual(len({w["device_group"] for w in forward}),3)
+        self.assertEqual(len({w["network_group"] for w in forward}),3)
+
+    def test_same_ip_or_same_device_workers_cannot_share_majority_group(self):
+        for conflict in ("ip", "device"):
+            with self.subTest(conflict=conflict):
+                with self.coord.connect() as db:
+                    if conflict=="ip":
+                        db.execute("UPDATE workers SET registration_ip=(SELECT registration_ip FROM workers WHERE worker_id='worker-a') WHERE worker_id='worker-c'")
+                    else:
+                        db.execute("UPDATE workers SET device_fingerprint=(SELECT device_fingerprint FROM workers WHERE worker_id='worker-a') WHERE worker_id='worker-c'")
+                with self.assertRaises(ApiError) as caught:
+                    self._create_task(f"collusion-{conflict}")
+                self.assertEqual(caught.exception.status,409)
+                with self.coord.connect() as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM tasks WHERE task_id=?",(f"collusion-{conflict}",)).fetchone())
+                    db.execute("UPDATE workers SET registration_ip='198.51.100.12',device_fingerprint=(SELECT device_fingerprint FROM identity_bindings WHERE role='worker' AND identity_id='worker-c') WHERE worker_id='worker-c'")
+
     def test_default_high_confidence_requires_three_distinct_workers(self):
         with self.coord.connect() as db:
             db.execute("UPDATE workers SET last_seen=? WHERE worker_id='worker-c'",(time.time()-120,))
         with self.assertRaises(ApiError) as caught:
             self._create_task("requires-three-workers")
         self.assertEqual(caught.exception.status,409)
-        self.assertIn("three distinct",caught.exception.message)
+        self.assertIn("three workers",caught.exception.message)
         with self.coord.connect() as db:
             self.assertIsNone(db.execute("SELECT 1 FROM tasks WHERE task_id='requires-three-workers'").fetchone())
             self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],20)
@@ -182,7 +212,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertEqual(sum(rewards.values()),2)
 
     def test_unsupported_privacy_mode_fails_closed_before_escrow(self):
-        for task_id, mode in (("tee-request", "tee"), ("confidential", "confidential")):
+        for task_id, mode in (("tee-request", "tee"),):
             with self.assertRaises(ApiError) as caught:
                 self._create_task(task_id, privacy_mode=mode)
             self.assertEqual(caught.exception.status, 422)
