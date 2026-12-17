@@ -40,6 +40,7 @@ class DependencyLockTests(unittest.TestCase):
         runtime_lock = (ROOT / "requirements.lock").read_text(encoding="utf-8")
         build_lock = (ROOT / "requirements-build.lock").read_text(encoding="utf-8")
         self.assertRegex(runtime_lock, r"(?m)^cryptography==50\.0\.2 \\")
+        self.assertRegex(runtime_lock, r"(?m)^pycparser==3\.11 \\")
         self.assertRegex(build_lock, r"(?m)^setuptools==84\.2\.1 \\")
         self.assertRegex(build_lock, r"(?m)^pip==26\.3\.1 \\")
 

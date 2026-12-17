@@ -4,7 +4,7 @@ This process is being prepared for v0.9.1 and later releases. It is not evidence
 
 ## Dependency inputs and lock files
 
-- `requirements.in` lists direct runtime dependencies. `requirements.lock` pins the complete resolved runtime dependency set and accepted SHA-256 hashes.
+- `requirements.in` lists runtime dependencies, including the cross-Python compatibility pins `pycparser<3.12` (3.12 requires Python 3.11+) and `typing-extensions`. `requirements.lock` pins the complete resolved runtime dependency set and accepted SHA-256 hashes.
 - `requirements-build.in` / `requirements-build.lock` pin build frontend/backend tooling.
 - `requirements-security.in` / `requirements-security.lock` pin the vulnerability scanner and CycloneDX SBOM generator, separate from runtime dependencies.
 - `requirements.txt` is the compatibility installation entry point and includes the runtime lock.

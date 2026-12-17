@@ -1,2 +1,5 @@
 # Direct runtime dependencies. Recompile requirements.lock when this file changes.
 cryptography>=50.0.2,<51
+# Keep cffi's parser compatible with Python 3.10; pycparser 3.12 needs Python 3.11+.
+pycparser>=3.11,<3.12
+typing-extensions>=4.13.2
