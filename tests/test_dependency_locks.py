@@ -43,6 +43,7 @@ class DependencyLockTests(unittest.TestCase):
         self.assertRegex(runtime_lock, r"(?m)^pycparser==3\.11 \\")
         self.assertRegex(build_lock, r"(?m)^setuptools==84\.2\.1 \\")
         self.assertRegex(build_lock, r"(?m)^pip==26\.3\.1 \\")
+        self.assertRegex(build_lock, r"(?m)^tomli==2\.5\.0 \\")
 
 
 if __name__ == "__main__":
