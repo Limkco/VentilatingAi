@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS task_workers (
  task_id TEXT NOT NULL, worker_id TEXT NOT NULL, role TEXT NOT NULL,
  worker_coord_url TEXT NOT NULL DEFAULT '', envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_until REAL,
- attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, result_digest TEXT,
+ attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, result_digest TEXT, reassign_checked_at REAL,
  PRIMARY KEY(task_id,worker_id), FOREIGN KEY(task_id) REFERENCES tasks(task_id)
 );
 CREATE TABLE IF NOT EXISTS ledger (
@@ -187,6 +187,8 @@ class Coordinator:
         task_worker_columns = {r[1] for r in db.execute("PRAGMA table_info(task_workers)")}
         if "worker_coord_url" not in task_worker_columns:
             db.execute("ALTER TABLE task_workers ADD COLUMN worker_coord_url TEXT NOT NULL DEFAULT ''")
+        if "reassign_checked_at" not in task_worker_columns:
+            db.execute("ALTER TABLE task_workers ADD COLUMN reassign_checked_at REAL")
         foreign_columns = {r[1] for r in db.execute("PRAGMA table_info(foreign_tasks)")}
         if "completed_at" not in foreign_columns:
             db.execute("ALTER TABLE foreign_tasks ADD COLUMN completed_at REAL")
@@ -642,8 +644,81 @@ class Coordinator:
         self.ensure_account(db, owner)
         return 200, {"owner_id": owner, "registered": True,"device_fingerprint":device_fingerprint}
 
+    def reassign_offline_assignments(self, db, now=None):
+        """Replace stale queued/leased assignees with unused local Workers without changing escrow."""
+        now=time.time() if now is None else now
+        rows=db.execute("SELECT tw.task_id,tw.worker_id,tw.role,t.privacy_mode,t.deadline,t.declaration_json "
+                        "FROM task_workers tw JOIN tasks t USING(task_id) "
+                        "LEFT JOIN workers w ON w.worker_id=tw.worker_id "
+                        "LEFT JOIN remote_workers rw ON rw.worker_id=tw.worker_id "
+                        "WHERE tw.state IN ('queued','leased') AND t.status IN ('pending','running') AND t.deadline>? "
+                        "AND COALESCE(w.last_seen,rw.last_seen,0)<=? "
+                        "AND (tw.reassign_checked_at IS NULL OR tw.reassign_checked_at<=?) ORDER BY t.created_at",
+                        (now,now-30,now-5)).fetchall()
+        reassigned=0
+        for item in rows:
+            declaration=json.loads(item["declaration_json"] or "{}")
+            envelopes=declaration.get("envelopes",{})
+            if not isinstance(envelopes,dict):
+                continue
+            prior=db.execute("SELECT worker_id FROM task_workers WHERE task_id=?",(item["task_id"],)).fetchall()
+            used_ids={row["worker_id"] for row in prior}
+            devices=set(); networks=set()
+            for row in prior:
+                local=db.execute("SELECT device_fingerprint,registration_ip FROM workers WHERE worker_id=?",(row["worker_id"],)).fetchone()
+                if local:
+                    device=local["device_fingerprint"] or row["worker_id"]
+                    if self.allow_shared_ip_demo:
+                        network="demo:"+row["worker_id"]
+                    elif self.admission_group_key:
+                        network=self.network_group(local["registration_ip"])
+                    else:
+                        network=local["registration_ip"] or row["worker_id"]
+                else:
+                    remote=db.execute("SELECT device_fingerprint,network_group FROM remote_workers WHERE worker_id=?",(row["worker_id"],)).fetchone()
+                    device=(remote["device_fingerprint"] if remote else "") or row["worker_id"]
+                    network=(remote["network_group"] if remote else "") or row["worker_id"]
+                devices.add(device); networks.add(network)
+            candidates=[]
+            for worker in db.execute("SELECT worker_id,reputation,registration_ip,device_fingerprint,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?",(now-30,)):
+                worker_id=worker["worker_id"]
+                if worker_id in used_ids or worker_id not in envelopes or not self.worker_has_capacity(db,worker_id,worker["reputation"],now):
+                    continue
+                if item["privacy_mode"]=="confidential" and (not worker["attested_until"] or worker["attested_until"]<=now or (worker["attestation_simulated"] and not self.allow_simulated_attestation)):
+                    continue
+                device=worker["device_fingerprint"] or worker_id
+                if self.allow_shared_ip_demo:
+                    network="demo:"+worker_id
+                elif self.admission_group_key:
+                    network=self.network_group(worker["registration_ip"])
+                else:
+                    network=worker["registration_ip"] or worker_id
+                if device in devices or network in networks:
+                    continue
+                candidates.append((worker,device,network))
+            if not candidates:
+                db.execute("UPDATE task_workers SET reassign_checked_at=? WHERE task_id=? AND worker_id=? AND state IN ('queued','leased')",
+                           (now,item["task_id"],item["worker_id"]))
+                continue
+            secrets.SystemRandom().shuffle(candidates)
+            candidates.sort(key=lambda entry:entry[0]["reputation"])
+            worker,device,network=candidates[0]
+            old_id=item["worker_id"]
+            db.execute("UPDATE task_workers SET state='expired',envelope_json='{}',lease_until=NULL,result_json=NULL WHERE task_id=? AND worker_id=? AND state IN ('queued','leased')",
+                       (item["task_id"],old_id))
+            if db.execute("SELECT changes()").fetchone()[0]!=1:
+                continue
+            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json) VALUES(?,?,?,?,?)",
+                       (item["task_id"],worker["worker_id"],item["role"],self.public_url,json.dumps(envelopes[worker["worker_id"]],separators=(",",":"))))
+            self.add_event(db,"task_worker_reassigned",{"task_id":item["task_id"],"old_worker_id":old_id,
+                                                           "new_worker_id":worker["worker_id"],"role":item["role"]})
+            self.replicate_task(db,item["task_id"],declaration)
+            reassigned+=1
+        return reassigned
+
     def expire_tasks(self, db, now=None):
         now = time.time() if now is None else now
+        self.reassign_offline_assignments(db,now)
         rows = db.execute("SELECT task_id,owner_id,escrow FROM tasks WHERE status IN ('pending','running') AND deadline<=?", (now,)).fetchall()
         for row in rows:
             db.execute("UPDATE tasks SET status='expired',error='task deadline elapsed',result_json=NULL,declaration_json=NULL WHERE task_id=?", (row["task_id"],))
@@ -979,7 +1054,9 @@ class Coordinator:
         worker_id=self._id(body.get("worker_id"),"worker_id")
         row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
         if not row: raise ApiError(403,"worker is not assigned to this task")
-        if row["status"] not in ("pending","running") or row["state"]=="submitted": raise ApiError(409,"task result is no longer acceptable")
+        remote_assignment=row["worker_coord_url"] and row["worker_coord_url"].rstrip("/")!=self.public_url
+        valid_lease=row["state"]=="leased" or (remote_assignment and row["state"]=="queued")
+        if row["status"] not in ("pending","running") or not valid_lease: raise ApiError(409,"task result is no longer acceptable")
         result_digest=body.get("result_digest",""); package=body.get("encrypted_result"); signature=body.get("signature","")
         if not isinstance(result_digest,str) or len(result_digest)!=64 or not isinstance(package,dict): raise ApiError(400,"malformed result")
         worker=db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
@@ -991,7 +1068,7 @@ class Coordinator:
         if set(package)!={"nonce","ciphertext","wrapped_key"}: raise ApiError(400,"malformed encrypted result envelope")
         record={**fields,"signature":signature}
         db.execute("UPDATE task_workers SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",(json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
-        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url FROM task_workers WHERE task_id=?",(task_id,)).fetchall()
+        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url FROM task_workers WHERE task_id=? AND state!='expired'",(task_id,)).fetchall()
         declaration=json.loads(row["declaration_json"]) if row["declaration_json"] else None
         winners=[]
         settled_amount=1
