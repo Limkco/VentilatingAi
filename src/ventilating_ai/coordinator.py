@@ -46,7 +46,13 @@ CREATE TABLE IF NOT EXISTS peer_summaries (
 );
 CREATE TABLE IF NOT EXISTS task_replicas (
  task_id TEXT NOT NULL, origin_coord_id TEXT NOT NULL, owner_id TEXT NOT NULL,
- snapshot_json TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(task_id,origin_coord_id)
+ snapshot_json TEXT NOT NULL, updated_at REAL NOT NULL, declaration_json TEXT NOT NULL DEFAULT '{}',
+ PRIMARY KEY(task_id,origin_coord_id)
+);
+CREATE TABLE IF NOT EXISTS replica_takeovers (
+ task_id TEXT NOT NULL, origin_coord_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'active', activated_at REAL NOT NULL,
+ PRIMARY KEY(task_id,origin_coord_id)
 );
 CREATE TABLE IF NOT EXISTS foreign_tasks (
  task_id TEXT NOT NULL, worker_id TEXT NOT NULL, role TEXT NOT NULL,
@@ -76,7 +82,8 @@ CREATE TABLE IF NOT EXISTS clients (
 CREATE TABLE IF NOT EXISTS accounts (account_id TEXT PRIMARY KEY, balance INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks (
  task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, client_public_key TEXT NOT NULL,
- client_signing_public_key TEXT NOT NULL, privacy_mode TEXT NOT NULL DEFAULT 'worker-visible',
+ client_signing_public_key TEXT NOT NULL, client_device_group TEXT NOT NULL DEFAULT '',
+ client_network_group TEXT NOT NULL DEFAULT '', privacy_mode TEXT NOT NULL DEFAULT 'worker-visible',
  status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
  created_at REAL NOT NULL, deadline REAL NOT NULL, result_json TEXT, error TEXT,
  declaration_json TEXT
@@ -85,6 +92,7 @@ CREATE TABLE IF NOT EXISTS task_workers (
  task_id TEXT NOT NULL, worker_id TEXT NOT NULL, role TEXT NOT NULL,
  worker_coord_url TEXT NOT NULL DEFAULT '', envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_until REAL,
  attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, result_digest TEXT, reassign_checked_at REAL,
+ reputation_eligible INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(task_id,worker_id), FOREIGN KEY(task_id) REFERENCES tasks(task_id)
 );
 CREATE TABLE IF NOT EXISTS ledger (
@@ -178,7 +186,9 @@ class Coordinator:
         # Upgrade databases created by the first local MVP without losing balances.
         columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
         for name, declaration in (("privacy_mode", "TEXT NOT NULL DEFAULT 'worker-visible'"),
-                                  ("deadline", "REAL NOT NULL DEFAULT 0")):
+                                  ("deadline", "REAL NOT NULL DEFAULT 0"),
+                                  ("client_device_group", "TEXT NOT NULL DEFAULT ''"),
+                                  ("client_network_group", "TEXT NOT NULL DEFAULT ''")):
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {declaration}")
         db.execute("UPDATE tasks SET deadline=created_at+300 WHERE deadline=0")
@@ -189,6 +199,11 @@ class Coordinator:
             db.execute("ALTER TABLE task_workers ADD COLUMN worker_coord_url TEXT NOT NULL DEFAULT ''")
         if "reassign_checked_at" not in task_worker_columns:
             db.execute("ALTER TABLE task_workers ADD COLUMN reassign_checked_at REAL")
+        if "reputation_eligible" not in task_worker_columns:
+            db.execute("ALTER TABLE task_workers ADD COLUMN reputation_eligible INTEGER NOT NULL DEFAULT 0")
+        replica_columns={r[1] for r in db.execute("PRAGMA table_info(task_replicas)")}
+        if "declaration_json" not in replica_columns:
+            db.execute("ALTER TABLE task_replicas ADD COLUMN declaration_json TEXT NOT NULL DEFAULT '{}'")
         foreign_columns = {r[1] for r in db.execute("PRAGMA table_info(foreign_tasks)")}
         if "completed_at" not in foreign_columns:
             db.execute("ALTER TABLE foreign_tasks ADD COLUMN completed_at REAL")
@@ -317,6 +332,9 @@ class Coordinator:
         if not isinstance(snapshot, dict): raise ApiError(400, "missing task snapshot")
         task_id = self._id(declaration.get("task_id"), "task_id")
         owner = self._id(declaration.get("owner_id"), "owner_id")
+        origin_url=snapshot.get("origin_coord_url")
+        if not isinstance(origin_url,str) or origin_url.rstrip("/")!=self.peer_urls_by_id.get(peer_id):
+            raise ApiError(401,"replica origin URL does not match the pinned peer")
         if declaration.get("terminal_sanitized") is True:
             if snapshot.get("status") not in ("complete", "rejected", "expired") or declaration.get("envelopes") != {}:
                 raise ApiError(400,"malformed sanitized terminal replica")
@@ -331,18 +349,174 @@ class Coordinator:
         existing=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
         if existing and (existing["encryption_public_key"]!=declaration["client_public_key"] or existing["signing_public_key"]!=signing):
             raise ApiError(409,"client identity key collision in replica")
+        active_takeover=db.execute("SELECT state FROM replica_takeovers WHERE task_id=? AND origin_coord_id=?",
+                                   (task_id,peer_id)).fetchone()
+        if active_takeover and active_takeover["state"] in ("active","completed"):
+            return 200,{"ok":True,"task_id":task_id,"takeover":active_takeover["state"],"snapshot_held":True}
         db.execute("INSERT OR IGNORE INTO clients(owner_id,encryption_public_key,signing_public_key,registered_at) VALUES(?,?,?,?)",
                    (owner,declaration["client_public_key"],signing,time.time()))
         self.ensure_account(db, owner)
-        db.execute("INSERT INTO task_replicas(task_id,origin_coord_id,owner_id,snapshot_json,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id,origin_coord_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,updated_at=excluded.updated_at",
-                   (task_id,peer_id,owner,json.dumps(snapshot,separators=(",",":")),time.time()))
+        db.execute("INSERT INTO task_replicas(task_id,origin_coord_id,owner_id,snapshot_json,updated_at,declaration_json) VALUES(?,?,?,?,?,?) ON CONFLICT(task_id,origin_coord_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,updated_at=excluded.updated_at,declaration_json=excluded.declaration_json",
+                   (task_id,peer_id,owner,json.dumps(snapshot,separators=(",",":")),time.time(),json.dumps(declaration,separators=(",",":"))))
         return 200,{"ok":True,"task_id":task_id,"replicated":True}
+
+    def activate_replica_takeover(self, db, task_id, owner_id):
+        row=db.execute("SELECT origin_coord_id,owner_id,snapshot_json,declaration_json FROM task_replicas WHERE task_id=? ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
+        if not row or row["owner_id"]!=owner_id:
+            raise ApiError(404,"task replica not found for this owner")
+        snapshot=json.loads(row["snapshot_json"])
+        declaration=json.loads(row["declaration_json"] or "{}")
+        if snapshot.get("status") not in ("pending","running") or declaration.get("terminal_sanitized"):
+            raise ApiError(409,"only an unfinished, non-sanitized replica can be taken over")
+        origin_url=snapshot.get("origin_coord_url","").rstrip("/")
+        if not origin_url or origin_url!=self.peer_urls_by_id.get(row["origin_coord_id"]):
+            raise ApiError(403,"replica origin is not a configured pinned peer")
+        if not declaration.get("envelopes"):
+            raise ApiError(409,"replica does not contain envelopes needed to continue execution")
+        deadline=snapshot.get("deadline")
+        if not isinstance(deadline,(int,float)) or deadline<=time.time():
+            raise ApiError(410,"replica task deadline has elapsed")
+        takeover=db.execute("SELECT state FROM replica_takeovers WHERE task_id=? AND origin_coord_id=?",
+                            (task_id,row["origin_coord_id"])).fetchone()
+        if takeover and takeover["state"] in ("active","completed"):
+            return 200,{"task_id":task_id,"takeover":takeover["state"],"idempotent":True}
+        # Refuse takeover while the configured origin responds. This is a safety check,
+        # not consensus: asymmetric partitions can still permit split brain.
+        from urllib.error import HTTPError, URLError
+        from urllib.request import urlopen
+        try:
+            with urlopen(origin_url+"/health",timeout=1.5) as response:
+                if 200<=response.status<500:
+                    raise ApiError(409,"origin Coordinator is reachable; takeover refused")
+        except HTTPError:
+            raise ApiError(409,"origin Coordinator is reachable; takeover refused")
+        except ApiError:
+            raise
+        except (URLError,TimeoutError,OSError):
+            pass
+        assignments=snapshot.get("assignments",[])
+        if not isinstance(assignments,list) or not assignments:
+            raise ApiError(409,"replica has no recoverable Worker assignments")
+        if any(a.get("worker_coord_url","").rstrip("/")!=self.public_url for a in assignments):
+            raise ApiError(409,"takeover requires every assigned Worker to be homed at this recovery Coordinator")
+        for assignment in assignments:
+            lease_until=assignment.get("lease_until") or 0
+            if assignment.get("state")=="submitted":
+                continue
+            if assignment.get("state")=="leased" and lease_until>time.time():
+                continue
+            assignment["state"]="queued"
+            assignment["lease_until"]=None
+        snapshot["status"]="running"
+        snapshot["takeover_active"]=True
+        snapshot["settlement_pending"]=True
+        snapshot["recovery_note"]="worker execution may resume here; escrow and reputation remain owned by origin"
+        db.execute("INSERT INTO replica_takeovers(task_id,origin_coord_id,owner_id,state,activated_at) VALUES(?,?,?,'active',?) "
+                   "ON CONFLICT(task_id,origin_coord_id) DO UPDATE SET state='active',activated_at=excluded.activated_at",
+                   (task_id,row["origin_coord_id"],owner_id,time.time()))
+        db.execute("UPDATE task_replicas SET snapshot_json=?,updated_at=? WHERE task_id=? AND origin_coord_id=?",
+                   (json.dumps(snapshot,separators=(",",":")),time.time(),task_id,row["origin_coord_id"]))
+        return 202,{"task_id":task_id,"takeover":"active","origin_coord_id":row["origin_coord_id"],
+                    "settlement_pending":True,"escrow_changed":False}
+
+    def claim_replica_takeover(self, db, worker_id, now=None):
+        now=time.time() if now is None else now
+        rows=db.execute("SELECT r.task_id,r.origin_coord_id,r.snapshot_json,r.declaration_json "
+                        "FROM task_replicas r JOIN replica_takeovers x ON x.task_id=r.task_id AND x.origin_coord_id=r.origin_coord_id "
+                        "WHERE x.state='active' ORDER BY r.updated_at").fetchall()
+        for row in rows:
+            snapshot=json.loads(row["snapshot_json"])
+            if snapshot.get("deadline",0)<=now:
+                continue
+            for assignment in snapshot.get("assignments",[]):
+                if assignment.get("worker_id")!=worker_id or assignment.get("state") not in ("queued","leased"):
+                    continue
+                if assignment.get("worker_coord_url","").rstrip("/")!=self.public_url:
+                    continue
+                if assignment.get("state")=="leased" and assignment.get("lease_until") and assignment["lease_until"]>now:
+                    continue
+                declaration=json.loads(row["declaration_json"] or "{}")
+                envelope=assignment.get("envelope_json")
+                if isinstance(envelope,str):
+                    envelope=json.loads(envelope)
+                if not isinstance(envelope,dict) or not envelope:
+                    continue
+                assignment["state"]="leased"
+                assignment["lease_until"]=now+300
+                db.execute("UPDATE task_replicas SET snapshot_json=?,updated_at=? WHERE task_id=? AND origin_coord_id=?",
+                           (json.dumps(snapshot,separators=(",",":")),now,row["task_id"],row["origin_coord_id"]))
+                return {"task_id":row["task_id"],"worker_id":worker_id,"role":assignment["role"],
+                        "envelope":envelope,"client_public_key":declaration["client_public_key"],
+                        "privacy_mode":declaration.get("privacy_mode","worker-visible"),
+                        "attestation_simulated":False,"replica_takeover":True}
+        return None
+
+    def submit_takeover_result(self, db, task_id, body):
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        row=db.execute("SELECT r.origin_coord_id,r.snapshot_json,x.state FROM task_replicas r "
+                       "JOIN replica_takeovers x ON x.task_id=r.task_id AND x.origin_coord_id=r.origin_coord_id "
+                       "WHERE r.task_id=? ORDER BY r.updated_at DESC LIMIT 1",(task_id,)).fetchone()
+        if not row or row["state"]!="active":
+            raise ApiError(404,"active replica takeover not found")
+        snapshot=json.loads(row["snapshot_json"])
+        if snapshot.get("deadline",0)<=time.time():
+            raise ApiError(410,"replica takeover deadline elapsed")
+        assignment=next((a for a in snapshot.get("assignments",[]) if a.get("worker_id")==worker_id),None)
+        if not assignment or assignment.get("state")!="leased":
+            raise ApiError(403,"Worker has no active lease for this replica task")
+        result_digest=body.get("result_digest","")
+        package=body.get("encrypted_result")
+        signature=body.get("signature","")
+        if not isinstance(result_digest,str) or len(result_digest)!=64 or not isinstance(package,dict) or set(package)!={"nonce","ciphertext","wrapped_key"}:
+            raise ApiError(400,"malformed takeover result")
+        worker=db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+        if not worker:
+            worker=db.execute("SELECT signing_public_key FROM remote_workers WHERE worker_id=?",(worker_id,)).fetchone()
+        if not worker:
+            raise ApiError(401,"Worker signing key is not known to the takeover Coordinator")
+        fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
+        try:
+            load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
+        except Exception as exc:
+            raise ApiError(401,"invalid takeover result signature") from exc
+        assignment.update({"state":"submitted","result_digest":result_digest,
+                           "result_json":json.dumps({**fields,"signature":signature},separators=(",",":")),
+                           "lease_until":None,"envelope_json":"{}"})
+        active=[a for a in snapshot.get("assignments",[]) if a.get("state")!="expired"]
+        if all(a.get("state")=="submitted" for a in active):
+            if snapshot.get("audit_required"):
+                from collections import Counter
+                counts=Counter(a.get("result_digest") for a in active)
+                winning_digest,count=counts.most_common(1)[0]
+                if count>len(active)//2:
+                    winners=[a for a in active if a.get("result_digest")==winning_digest]
+                    chosen=next((a for a in winners if a.get("role")=="primary"),winners[0])
+                    snapshot["status"]="complete"
+                    snapshot["result"]=json.loads(chosen["result_json"])
+                else:
+                    snapshot["status"]="rejected"
+                    snapshot["error"]="no majority result during replica takeover"
+            else:
+                primary=next((a for a in active if a.get("role")=="primary"),active[0])
+                snapshot["status"]="complete"
+                snapshot["result"]=json.loads(primary["result_json"])
+            snapshot["settlement_pending"]=True
+            snapshot["recovered_by"]=self.coordinator_id
+            snapshot["recovery_note"]="result recovered; point escrow and reputation require origin reconciliation"
+            db.execute("UPDATE replica_takeovers SET state='completed' WHERE task_id=? AND origin_coord_id=?",
+                       (task_id,row["origin_coord_id"]))
+        db.execute("UPDATE task_replicas SET snapshot_json=?,updated_at=? WHERE task_id=? AND origin_coord_id=?",
+                   (json.dumps(snapshot,separators=(",",":")),time.time(),task_id,row["origin_coord_id"]))
+        return 202 if snapshot.get("status")=="running" else 200,{"task_id":task_id,"status":snapshot.get("status"),
+                                                                      "settlement_pending":snapshot.get("settlement_pending",False)}
 
     def delete_replica(self, db, body, peer_id):
         """Delete only the replica owned by the authenticated origin coordinator."""
         task_id=self._id(body.get("task_id"),"task_id")
         db.execute("DELETE FROM task_replicas WHERE task_id=? AND origin_coord_id=?",(task_id,peer_id))
-        return 200,{"ok":True,"deleted":db.execute("SELECT changes()").fetchone()[0] > 0}
+        deleted=db.execute("SELECT changes()").fetchone()[0] > 0
+        db.execute("DELETE FROM replica_takeovers WHERE task_id=? AND origin_coord_id=?",(task_id,peer_id))
+        return 200,{"ok":True,"deleted":deleted}
 
     def accept_federated_ack(self, db, body, peer_id):
         task_id=self._id(body.get("task_id"),"task_id")
@@ -463,15 +637,16 @@ class Coordinator:
 
     def replicate_task(self, db, task_id, declaration=None):
         if not self.peers: return 0
-        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error,client_device_group,client_network_group FROM tasks WHERE task_id=?",(task_id,)).fetchone()
         if not task: return
-        assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,envelope_json,result_digest FROM task_workers WHERE task_id=?",(task_id,))]
+        assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,lease_until,envelope_json,result_digest,reputation_eligible FROM task_workers WHERE task_id=?",(task_id,))]
         if declaration is None:
             # Task declaration remains stored in local encrypted task fields only until ACK;
             # callers that need replication pass the original signed declaration.
             return
         snapshot={"task_id":task_id,"owner_id":task["owner_id"],"origin_coord_url":self.public_url,"status":task["status"],"escrow":task["escrow"],
                   "audit_required":bool(task["audit_required"]),"deadline":task["deadline"],"assignments":assignments,
+                  "client_device_group":task["client_device_group"],"client_network_group":task["client_network_group"],
                   "result":json.loads(task["result_json"]) if task["result_json"] else None,"error":task["error"]}
         replica_declaration=declaration
         if task["status"] in ("complete","rejected","expired"):
@@ -537,6 +712,8 @@ class Coordinator:
             db.execute("DELETE FROM auth_nonces WHERE seen_at<?", (time.time() - 180,))
             if role == "node":
                 row = db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?", (key_id,)).fetchone()
+                if not row:
+                    row = db.execute("SELECT signing_public_key FROM remote_workers WHERE worker_id=?", (key_id,)).fetchone()
             else:
                 row = db.execute("SELECT signing_public_key FROM clients WHERE owner_id=?", (key_id,)).fetchone()
             if not row:
@@ -647,7 +824,7 @@ class Coordinator:
     def reassign_offline_assignments(self, db, now=None):
         """Replace stale queued/leased assignees with unused local Workers without changing escrow."""
         now=time.time() if now is None else now
-        rows=db.execute("SELECT tw.task_id,tw.worker_id,tw.role,t.privacy_mode,t.deadline,t.declaration_json "
+        rows=db.execute("SELECT tw.task_id,tw.worker_id,tw.role,t.owner_id,t.client_device_group,t.client_network_group,t.privacy_mode,t.deadline,t.declaration_json "
                         "FROM task_workers tw JOIN tasks t USING(task_id) "
                         "LEFT JOIN workers w ON w.worker_id=tw.worker_id "
                         "LEFT JOIN remote_workers rw ON rw.worker_id=tw.worker_id "
@@ -695,21 +872,27 @@ class Coordinator:
                     network=worker["registration_ip"] or worker_id
                 if device in devices or network in networks:
                     continue
-                candidates.append((worker,device,network))
+                affinity_network=self.network_group(worker["registration_ip"]) if worker["registration_ip"] else ""
+                associated=(worker_id==item["owner_id"] or
+                            bool(item["client_device_group"] and device==item["client_device_group"]) or
+                            bool(item["client_network_group"] and affinity_network==item["client_network_group"]))
+                affinity_known=bool(item["client_device_group"] or item["client_network_group"])
+                candidates.append((worker,device,network,int(not associated and affinity_known)))
             if not candidates:
                 db.execute("UPDATE task_workers SET reassign_checked_at=? WHERE task_id=? AND worker_id=? AND state IN ('queued','leased')",
                            (now,item["task_id"],item["worker_id"]))
                 continue
             secrets.SystemRandom().shuffle(candidates)
             candidates.sort(key=lambda entry:entry[0]["reputation"])
-            worker,device,network=candidates[0]
+            worker,device,network,reputation_eligible=candidates[0]
             old_id=item["worker_id"]
             db.execute("UPDATE task_workers SET state='expired',envelope_json='{}',lease_until=NULL,result_json=NULL WHERE task_id=? AND worker_id=? AND state IN ('queued','leased')",
                        (item["task_id"],old_id))
             if db.execute("SELECT changes()").fetchone()[0]!=1:
                 continue
-            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json) VALUES(?,?,?,?,?)",
-                       (item["task_id"],worker["worker_id"],item["role"],self.public_url,json.dumps(envelopes[worker["worker_id"]],separators=(",",":"))))
+            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json,reputation_eligible) VALUES(?,?,?,?,?,?)",
+                       (item["task_id"],worker["worker_id"],item["role"],self.public_url,
+                        json.dumps(envelopes[worker["worker_id"]],separators=(",",":")),reputation_eligible))
             self.add_event(db,"task_worker_reassigned",{"task_id":item["task_id"],"old_worker_id":old_id,
                                                            "new_worker_id":worker["worker_id"],"role":item["role"]})
             self.replicate_task(db,item["task_id"],declaration)
@@ -860,14 +1043,21 @@ class Coordinator:
                 return 200, {"account_id": account, "balance": row[0]}
             if method == "POST" and path == "/v1/tasks":
                 if role != "client" or body.get("owner_id") != principal: raise ApiError(403, "task owner does not match authenticated client")
-                return self.submit_task(db, body)
+                return self.submit_task(db, body, source_ip)
             if method == "POST" and path == "/v1/workers/claim":
                 if role != "node" or body.get("worker_id") != principal: raise ApiError(403, "worker does not match authenticated node")
                 return self.claim_task(db, body)
+            if method == "POST" and path.startswith("/v1/tasks/") and path.endswith("/takeover"):
+                task_id=path.split("/")[3]
+                if role!="client" or principal!=body.get("owner_id"):
+                    raise ApiError(403,"task owner signature required for failover activation")
+                return self.activate_replica_takeover(db,task_id,principal)
             if method == "POST" and path.startswith("/v1/tasks/") and path.endswith("/result"):
                 if role != "node": raise ApiError(403, "node signature required")
                 task_id = path.split("/")[3]
                 if body.get("worker_id") != principal: raise ApiError(403, "result signer does not match authenticated node")
+                takeover=db.execute("SELECT state FROM replica_takeovers WHERE task_id=? ORDER BY activated_at DESC LIMIT 1",(task_id,)).fetchone()
+                if takeover and takeover["state"]=="active": return self.submit_takeover_result(db,task_id,body)
                 foreign = db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=?", (task_id, principal)).fetchone()
                 if foreign: return self.submit_foreign_result(db, task_id, body)
                 return self.submit_result(db, task_id, body)
@@ -883,7 +1073,7 @@ class Coordinator:
                     replica=db.execute("SELECT owner_id,snapshot_json FROM task_replicas WHERE task_id=? ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
                     if not replica or replica["owner_id"]!=owner or owner!=principal: raise ApiError(404,"task or replica not found")
                     snap=json.loads(replica["snapshot_json"])
-                    response={"task_id":task_id,"status":snap.get("status","replica_pending"),"audit_required":snap.get("audit_required",False),"escrow":snap.get("escrow",0),"assignments":snap.get("assignments",[]),"error":snap.get("error"),"replica":True}
+                    response={"task_id":task_id,"status":snap.get("status","replica_pending"),"audit_required":snap.get("audit_required",False),"escrow":snap.get("escrow",0),"assignments":snap.get("assignments",[]),"error":snap.get("error"),"replica":True,"takeover_active":snap.get("takeover_active",False),"settlement_pending":snap.get("settlement_pending",False),"recovered_by":snap.get("recovered_by"),"recovery_note":snap.get("recovery_note")}
                     if snap.get("result"): response["result"]=snap["result"]
                     return 200,response
                 if owner != row["owner_id"] or owner != principal: raise ApiError(403, "owner mismatch")
@@ -905,7 +1095,7 @@ class Coordinator:
         hourly_limit=3 if reputation<0.5 else (10 if reputation<1.0 else 25)
         return completed_local+completed_foreign<hourly_limit
 
-    def submit_task(self, db, body):
+    def submit_task(self, db, body, source_ip=""):
         task_id = self._id(body.get("task_id"), "task_id")
         owner = self._id(body.get("owner_id"), "owner_id")
         client_key = body.get("client_public_key", "")
@@ -916,6 +1106,9 @@ class Coordinator:
         client = db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?", (owner,)).fetchone()
         if not client or client["encryption_public_key"] != client_key or client["signing_public_key"] != client_signing_key:
             raise ApiError(401, "task keys do not match registered client keys")
+        binding=db.execute("SELECT device_fingerprint FROM identity_bindings WHERE role='client' AND identity_id=?",(owner,)).fetchone()
+        client_device_group=binding["device_fingerprint"] if binding else ""
+        client_network_group=self.network_group(source_ip) if source_ip and source_ip!="unknown" else ""
         envelopes = body.get("envelopes")
         if not isinstance(envelopes, dict) or not envelopes: raise ApiError(400, "envelopes must map worker IDs to encrypted task envelopes")
         task_fields = {k: body[k] for k in ("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")}
@@ -934,12 +1127,14 @@ class Coordinator:
             candidates.append({"worker_id":row["worker_id"],"reputation":row["reputation"],"home_coord_id":self.coordinator_id,
                                "home_coord_url":self.public_url,"device_group":row["device_fingerprint"] or row["worker_id"],
                                "network_group":("demo:"+row["worker_id"]) if self.allow_shared_ip_demo else (self.network_group(row["registration_ip"]) if self.admission_group_key else (row["registration_ip"] or row["worker_id"])),
+                               "affinity_network_group":self.network_group(row["registration_ip"]) if row["registration_ip"] else "",
                                "attestation_measurement":row["attestation_measurement"],"attestation_simulated":bool(row["attestation_simulated"])})
         if privacy_mode=="worker-visible":
             for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url,device_fingerprint,network_group FROM remote_workers WHERE last_seen>?",(now-45,)):
                 if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}:
                     candidates.append({**dict(row),"device_group":row["device_fingerprint"] or row["worker_id"],
-                                       "network_group":row["network_group"] or row["worker_id"],"attestation_simulated":False})
+                                       "network_group":row["network_group"] or row["worker_id"],
+                                       "affinity_network_group":row["network_group"],"attestation_simulated":False})
         if not candidates:
             if privacy_mode=="confidential":
                 raise ApiError(409,"no online worker has a fresh, trusted attestation for the requested measurement")
@@ -968,11 +1163,15 @@ class Coordinator:
         if any(not isinstance(envelopes.get(c["worker_id"]),dict) for c,_ in selected): raise ApiError(400,"missing assigned worker envelope")
         deadline=now+self.task_timeout
         db.execute("UPDATE accounts SET balance=balance-? WHERE account_id=?",(fee,owner))
-        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,privacy_mode,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,'pending',?,?,?,?,?)",
-                   (task_id,owner,client_key,client_signing_key,privacy_mode,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
+        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,client_device_group,client_network_group,privacy_mode,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
+                   (task_id,owner,client_key,client_signing_key,client_device_group,client_network_group,privacy_mode,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
         for candidate,role_name in selected:
-            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json) VALUES(?,?,?,?,?)",
-                       (task_id,candidate["worker_id"],role_name,candidate["home_coord_url"],json.dumps(envelopes[candidate["worker_id"]],separators=(",",":"))))
+            associated=(candidate["worker_id"]==owner or
+                        bool(client_device_group and candidate.get("device_group")==client_device_group) or
+                        bool(client_network_group and candidate.get("affinity_network_group")==client_network_group))
+            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json,reputation_eligible) VALUES(?,?,?,?,?,?)",
+                       (task_id,candidate["worker_id"],role_name,candidate["home_coord_url"],
+                        json.dumps(envelopes[candidate["worker_id"]],separators=(",",":")),int(not associated)))
         self.add_event(db,"task_escrowed",{"task_id":task_id,"owner_id":owner,"amount":fee,"workers":[c["worker_id"] for c,_ in selected],"audit":audit,"deadline":deadline})
         remote_groups={}
         for candidate,role_name in selected:
@@ -1002,6 +1201,9 @@ class Coordinator:
             db.execute("UPDATE task_workers SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(now+300,row["task_id"],worker_id))
             db.execute("UPDATE tasks SET status='running' WHERE task_id=? AND status='pending'",(row["task_id"],))
             return 200,{"task":{"task_id":row["task_id"],"worker_id":worker_id,"role":row["role"],"envelope":json.loads(row["envelope_json"]),"client_public_key":row["client_public_key"],"privacy_mode":row["privacy_mode"],"attestation_simulated":bool(row["attestation_simulated"]),"attestation_measurement":row["attestation_measurement"]}}
+        takeover_task=self.claim_replica_takeover(db,worker_id,time.time())
+        if takeover_task:
+            return 200,{"task":takeover_task}
         foreign = db.execute("SELECT task_id,role,envelope_json,client_public_key,deadline FROM foreign_tasks WHERE worker_id=? AND state IN ('queued','leased') AND deadline>? AND (state='queued' OR lease_until<?) ORDER BY rowid LIMIT 1",(worker_id,time.time(),time.time())).fetchone()
         if not foreign: return 200,{"task":None}
         db.execute("UPDATE foreign_tasks SET state='leased',lease_until=?,attempts=attempts+1 WHERE task_id=? AND worker_id=?",(time.time()+300,foreign["task_id"],worker_id))
@@ -1052,7 +1254,7 @@ class Coordinator:
 
     def submit_result(self, db, task_id, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
-        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
+        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,tw.reputation_eligible,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
         if not row: raise ApiError(403,"worker is not assigned to this task")
         remote_assignment=row["worker_coord_url"] and row["worker_coord_url"].rstrip("/")!=self.public_url
         valid_lease=row["state"]=="leased" or (remote_assignment and row["state"]=="queued")
@@ -1068,7 +1270,7 @@ class Coordinator:
         if set(package)!={"nonce","ciphertext","wrapped_key"}: raise ApiError(400,"malformed encrypted result envelope")
         record={**fields,"signature":signature}
         db.execute("UPDATE task_workers SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",(json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
-        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url FROM task_workers WHERE task_id=? AND state!='expired'",(task_id,)).fetchall()
+        assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url,reputation_eligible FROM task_workers WHERE task_id=? AND state!='expired'",(task_id,)).fetchall()
         declaration=json.loads(row["declaration_json"]) if row["declaration_json"] else None
         winners=[]
         settled_amount=1
@@ -1093,7 +1295,8 @@ class Coordinator:
             winners=[a for a in assignments if a["result_digest"]==winning_digest]
             losers=[a for a in assignments if a["result_digest"]!=winning_digest]
             for assignment in winners:
-                self.adjust_reputation(db,assignment["worker_id"],0.02,task_id)
+                if assignment["reputation_eligible"]:
+                    self.adjust_reputation(db,assignment["worker_id"],0.02,task_id)
                 self.award_worker(db,task_id,assignment["worker_id"],assignment["worker_coord_url"])
             for assignment in losers:
                 self.adjust_reputation(db,assignment["worker_id"],-0.15,task_id)
@@ -1104,7 +1307,7 @@ class Coordinator:
             primary=next((a for a in winners if a["role"]=="primary"),winners[0])
         else:
             primary=next(a for a in assignments if a["role"]=="primary")
-            self.adjust_reputation(db,worker_id,0.02,task_id)
+            # Reputation is earned only on an audited majority result; this one-worker mode has no majority.
             self.award_worker(db,task_id,worker_id,row["worker_coord_url"])
         db.execute("UPDATE tasks SET status='complete',result_json=? WHERE task_id=?",(primary["result_json"],task_id))
         db.execute("UPDATE task_workers SET envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
@@ -1119,6 +1322,15 @@ class Coordinator:
             replica=db.execute("SELECT owner_id,origin_coord_id,snapshot_json FROM task_replicas WHERE task_id=? LIMIT 1",(task_id,)).fetchone()
             if not replica or replica["owner_id"]!=principal or body.get("owner_id")!=principal: raise ApiError(404,"task replica not found")
             snapshot=json.loads(replica["snapshot_json"])
+            takeover=db.execute("SELECT state FROM replica_takeovers WHERE task_id=? AND origin_coord_id=?",
+                                (task_id,replica["origin_coord_id"])).fetchone()
+            if takeover:
+                # Keep the recovery receipt for manual origin reconciliation; do not ACK
+                # a task that the origin still considers pending or mutate its escrow.
+                snapshot["client_acknowledged"]=True
+                db.execute("UPDATE task_replicas SET snapshot_json=?,updated_at=? WHERE task_id=? AND origin_coord_id=?",
+                           (json.dumps(snapshot,separators=(",",":")),time.time(),task_id,replica["origin_coord_id"]))
+                return 200,{"task_id":task_id,"deleted":False,"replica":True,"settlement_pending":True}
             origin_url=snapshot.get("origin_coord_url")
             if origin_url:
                 self.enqueue_federation(db,origin_url,"/v1/federation/ack",{"task_id":task_id,"owner_id":principal})

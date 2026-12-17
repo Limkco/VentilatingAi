@@ -55,7 +55,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             self.coord.register_client(db, registration)
 
-    def _create_task(self, task_id, privacy_mode="worker-visible"):
+    def _create_task(self, task_id, privacy_mode="worker-visible", source_ip=""):
         with self.coord.connect() as db:
             self.coord.ensure_account(db, self.owner)
             db.execute("UPDATE accounts SET balance=20 WHERE account_id=?", (self.owner,))
@@ -68,7 +68,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
                 "privacy_mode": privacy_mode, "envelopes": envelopes}
         task["signature"] = b64(self.client_sign.sign(canonical_json(task)))
         with self.coord.connect() as db:
-            return self.coord.submit_task(db, task)
+            return self.coord.submit_task(db, task,source_ip)
 
     def test_worker_stats_are_private_to_the_worker_and_report_earnings(self):
         with self.coord.connect() as db:
@@ -212,6 +212,41 @@ class CoordinatorSecurityTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],20)
             self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(lost,)).fetchone()[0],0)
 
+    def test_same_device_or_ip_client_cannot_raise_worker_reputation(self):
+        for index,association in enumerate(("device","ip")):
+            with self.subTest(association=association):
+                if association=="device":
+                    with self.coord.connect() as db:
+                        db_device=db.execute("SELECT device_fingerprint FROM identity_bindings WHERE role='worker' AND identity_id='worker-a'").fetchone()[0]
+                        db.execute("UPDATE identity_bindings SET device_fingerprint=? WHERE role='client' AND identity_id=?",(db_device,self.owner))
+                    source_ip=""
+                else:
+                    source_ip="198.51.100.10"  # worker-a's registered network group
+                task_id=f"related-reputation-{index}"
+                _,accepted=self._create_task(task_id,source_ip=source_ip)
+                with self.coord.connect() as db:
+                    eligibility={r["worker_id"]:r["reputation_eligible"] for r in db.execute("SELECT worker_id,reputation_eligible FROM task_workers WHERE task_id=?",(task_id,))}
+                self.assertEqual(eligibility["worker-a"],0)
+                for worker_id in accepted["assigned_workers"]:
+                    with self.coord.connect() as db:
+                        self.coord.claim_task(db,{"worker_id":worker_id})
+                        code,result=self.coord.submit_result(db,task_id,self._signed_result(task_id,worker_id,"c"*64))
+                self.assertEqual(result["status"],"complete")
+                with self.coord.connect() as db:
+                    rep_a=db.execute("SELECT reputation FROM workers WHERE worker_id='worker-a'").fetchone()[0]
+                    self.assertEqual(rep_a,0.0)
+
+    def test_unverified_single_worker_execution_does_not_raise_reputation(self):
+        self.coord.audit_probability=0.0
+        _,accepted=self._create_task("no-audit-no-reputation")
+        self.assertFalse(accepted["audit_required"])
+        worker_id=accepted["assigned_workers"][0]
+        with self.coord.connect() as db:
+            self.coord.claim_task(db,{"worker_id":worker_id})
+            code,result=self.coord.submit_result(db,"no-audit-no-reputation",self._signed_result("no-audit-no-reputation",worker_id,"d"*64))
+            self.assertEqual(result["status"],"complete")
+            self.assertEqual(db.execute("SELECT reputation FROM workers WHERE worker_id=?",(worker_id,)).fetchone()[0],0.0)
+
     def test_low_reputation_hourly_completion_limit_is_three(self):
         for index in range(3):
             task_id=f"low-rep-{index}"
@@ -296,8 +331,10 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0]
             rewards={wid:db.execute("SELECT balance FROM accounts WHERE account_id=?",(wid,)).fetchone()[0] for wid in workers}
+            reputations={wid:db.execute("SELECT reputation FROM workers WHERE worker_id=?",(wid,)).fetchone()[0] for wid in workers}
         self.assertEqual(balance,18)  # three-point escrow, one-point refund, two awarded credits
         self.assertEqual(sum(rewards.values()),2)
+        self.assertEqual([reputations[wid] for wid in workers], [0.02,0.02,0.0])
 
     def test_unsupported_privacy_mode_fails_closed_before_escrow(self):
         for task_id, mode in (("tee-request", "tee"),):

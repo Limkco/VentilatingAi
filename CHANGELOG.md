@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — proposed, 2026-12-16 (not yet released)
+
+- Restrict reputation gains to eligible Workers on majority-verified audited tasks; same-device/network-group client activity and unaudited single-Worker tasks earn no reputation.
+- Add an encrypted per-client offline prompt outbox that retries queued asks when connectivity returns.
+- Add an opt-in, owner-authorized replica takeover exercise for unfinished tasks, with origin-owned settlement explicitly left pending.
+- Add a 50-process local signed-claim benchmark, recorded run, failover exercise notes, and 0.4.0-to-0.5.0 upgrade guidance.
+- Add additive SQLite schema migrations for reputation eligibility, replica declarations, and takeover state.
+
 ## 0.3.0 — 2026-12-16
 
 - Replace shared-secret federation authentication with pinned Ed25519 coordinator identities and replay-protected requests.

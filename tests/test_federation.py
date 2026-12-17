@@ -10,7 +10,7 @@ from ventilating_ai.crypto import (
     b64, canonical_json, encrypt_for_worker, load_or_create_rsa,
     load_or_create_signing, load_rsa_public, public_pem,
 )
-from ventilating_ai.http_client import request_json
+from ventilating_ai.http_client import ApiClientError, request_json
 from ventilating_ai.node import process_one
 from ventilating_ai.federation import (FederationError, read_seeds, post_json,
                                          verify_coordinator_pin)
@@ -109,6 +109,57 @@ class FederatedCoordinatorTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed,0.2)
         self.assertLess(elapsed,1.5)
 
+    def test_replica_takeover_resumes_execution_but_keeps_settlement_pending(self):
+        root=Path(self.temp.name)
+        client_enc=load_or_create_rsa(root/"takeover-client"/"enc")
+        client_sign=load_or_create_signing(root/"takeover-client"/"sign")
+        client_device=load_or_create_signing(root/"takeover-client"/"device")
+        owner="takeover-owner"
+        registration={"owner_id":owner,"encryption_public_key":public_pem(client_enc.public_key()),
+                      "signing_public_key":public_pem(client_sign.public_key()),
+                      "device_public_key":public_pem(client_device.public_key())}
+        registration["proof"]=b64(client_sign.sign(canonical_json(registration)))
+        registration["device_proof"]=b64(client_device.sign(canonical_json({"role":"client","identity_id":owner,"device_public_key":registration["device_public_key"]})))
+        request_json(self.a.public_url,"POST","/v1/clients/register",registration)
+        identity=("client",owner,client_sign)
+        with self.a.connect() as db:
+            self.a.ensure_account(db,owner)
+            db.execute("UPDATE accounts SET balance=5 WHERE account_id=?",(owner,))
+        worker=request_json(self.a.public_url,"GET","/v1/workers",identity=identity)[1]["workers"][0]
+        task_id="takeover-pending-task"
+        envelope=encrypt_for_worker(canonical_json({"prompt":"failover exercise"}),task_id,"worker-b",
+                                    load_rsa_public(worker["encryption_public_key"]))
+        declaration={"task_id":task_id,"owner_id":owner,"client_public_key":public_pem(client_enc.public_key()),
+                     "client_signing_public_key":public_pem(client_sign.public_key()),"privacy_mode":"worker-visible",
+                     "envelopes":{"worker-b":envelope}}
+        declaration["signature"]=b64(client_sign.sign(canonical_json(declaration)))
+        accepted=request_json(self.a.public_url,"POST","/v1/tasks",declaration,identity=identity)[1]
+        self.assertEqual(accepted["assigned_workers"],["worker-b"])
+        with self.assertRaises(ApiClientError) as caught:
+            request_json(self.b.public_url,"POST",f"/v1/tasks/{task_id}/takeover",{"owner_id":owner},identity=identity)
+        self.assertIn("reachable",str(caught.exception))
+
+        # Simulate an origin crash. The replica is activated only by the owner and after
+        # the peer health endpoint becomes unreachable.
+        self.server_a.shutdown(); self.server_a.server_close(); self.threads[0].join(timeout=2)
+        _,takeover=request_json(self.b.public_url,"POST",f"/v1/tasks/{task_id}/takeover",{"owner_id":owner},identity=identity)
+        self.assertEqual(takeover["takeover"],"active")
+        self.assertTrue(takeover["settlement_pending"])
+        process_one(self.b.public_url,"worker-b",self.worker_enc,self.worker_sign)
+        recovered=request_json(self.b.public_url,"GET",f"/v1/tasks/{task_id}?owner={owner}",identity=identity)[1]
+        self.assertEqual(recovered["status"],"complete")
+        self.assertTrue(recovered["settlement_pending"])
+        self.assertEqual(recovered["recovered_by"],"coord-b")
+        with self.a.connect() as db:
+            self.assertEqual(db.execute("SELECT status FROM tasks WHERE task_id=?",(task_id,)).fetchone()[0],"pending")
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(owner,)).fetchone()[0],4)
+        with self.b.connect() as db:
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id='worker-b'").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT reputation FROM workers WHERE worker_id='worker-b'").fetchone()[0],0.0)
+        ack=request_json(self.b.public_url,"POST",f"/v1/tasks/{task_id}/ack",{"owner_id":owner},identity=identity)[1]
+        self.assertFalse(ack["deleted"])
+        self.assertTrue(ack["settlement_pending"])
+
     def test_remote_worker_dispatch_forwards_result_and_settles_at_home(self):
         root = Path(self.temp.name)
         client_enc = load_or_create_rsa(root / "client" / "enc")
@@ -175,7 +226,7 @@ class FederatedCoordinatorTests(unittest.TestCase):
             summary = replica is not None
         self.assertEqual(owner_balance, 4)
         self.assertEqual(worker_balance, 1)
-        self.assertAlmostEqual(reputation, 0.02)
+        self.assertAlmostEqual(reputation, 0.0)  # one-worker unaudited tasks do not build reputation
         self.assertTrue(summary)
         replica_snapshot=json.loads(replica["snapshot_json"])
         self.assertEqual(replica_snapshot["status"],"complete")
