@@ -20,6 +20,8 @@ from .federation import FederationError, Seed, read_seed_entries, verify_coordin
 from .privacy import chunk_text, partition_worker_groups, redact_sensitive, restore_sensitive
 from .chunk_merge import merge_chunk_results
 from .offline_queue import OfflineQueue
+from .plugins import install_plugin, list_plugins, remove_plugin, render_plugin_template
+from .privacy_audit import PrivacyAuditLog
 
 
 def coordinator_entries(args):
@@ -129,11 +131,20 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
         "client_public_key": public_pem(encryption_key.public_key()),
         "client_signing_public_key": public_pem(signing_key.public_key()),
         "privacy_mode": args.privacy_mode,
+        "min_model_quality":args.min_model_quality,
         "envelopes": envelopes,
     }
     task["signature"] = b64(signing_key.sign(canonical_json(task)))
     _, accepted = request_json(base_url, "POST", "/v1/tasks", task,
                                identity=identity, ca_cert=args.ca_cert)
+    accepted["task_id"]=task_id
+    profile_by_id={worker["worker_id"]:worker for worker in workers}
+    PrivacyAuditLog(args.state_dir/args.owner).append_task(
+        task_id,[{"worker_id":wid,"model_name":profile_by_id.get(wid,{}).get("model_name","unknown"),
+                  "quantization":profile_by_id.get(wid,{}).get("model_quantization","unknown"),
+                  "quality_tier":profile_by_id.get(wid,{}).get("model_quality_tier","unknown")}
+                 for wid in accepted.get("assigned_workers",[])],
+        args.privacy_mode,bool(getattr(args,"_prompt_redacted",False)),args.min_model_quality)
     print(f"Task {chunk_number}/{chunk_count}: {task_id}")
     print(f"Assigned: {', '.join(accepted['assigned_workers'])}; audit={accepted['audit_required']}; escrow={accepted['fee']} point(s)")
     deadline = time.monotonic() + args.timeout
@@ -148,7 +159,9 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
             signer_id = result_record["worker_id"]
             if signer_id not in worker_keys:
                 raise SystemExit("Result signer was not among the advertised workers")
-            signed_fields = {k: result_record[k] for k in ("task_id", "worker_id", "result_digest", "encrypted_result")}
+            signed_keys=("task_id","worker_id","result_digest","encrypted_result")
+            signed_keys+=tuple(key for key in ("model_name","quantization","quality_tier") if key in result_record)
+            signed_fields = {k: result_record[k] for k in signed_keys}
             try:
                 load_ed25519_public(worker_keys[signer_id]).verify(unb64(result_record["signature"]), canonical_json(signed_fields))
             except (InvalidSignature, ValueError) as exc:
@@ -184,7 +197,8 @@ def resolve_task_prompt(args):
             return f"Summarize the following text in a concise, faithful way. Keep key facts and decisions; do not invent details.\n\n{text}"
         if template=="explain-code":
             return f"Explain the following code in clear, beginner-friendly Chinese. Describe its purpose, important steps, inputs, outputs, and notable risks. Do not execute it.\n\n{text}"
-        raise ValueError("unknown task template")
+        return render_plugin_template(args.state_dir/"plugins",template,text,
+                                      getattr(args,"target_language","English") or "English")
     if not prompt or text:
         raise ValueError("provide --prompt, or select --template and provide --text")
     return prompt
@@ -192,7 +206,7 @@ def resolve_task_prompt(args):
 
 def _queue_item(args):
     return {"prompt":args.prompt,"privacy_mode":args.privacy_mode,"chunk_size":args.chunk_size,
-            "redact_sensitive":args.redact_sensitive,"timeout":args.timeout,
+            "redact_sensitive":args.redact_sensitive,"min_model_quality":args.min_model_quality,"timeout":args.timeout,
             "merge_local_model":args.merge_local_model,"merge_ollama_url":args.merge_ollama_url,
             "merge_timeout":args.merge_timeout,"poll_interval":args.poll_interval}
 
@@ -256,6 +270,7 @@ def command_ask(args, encryption_key, signing_key, identity):
         print(f"Client-side redaction: {len(mapping)} distinct value(s) masked; review that patterns caught the sensitive fields you intended.")
     results = []
     assigned = set()
+    args._prompt_redacted=bool(mapping)
     claim=getattr(args,"_outbox_claim",None)
     if claim:
         claim[0].mark_attempting(claim[1])
@@ -322,11 +337,12 @@ def main():
     ask = sub.add_parser("ask", help="submit one encrypted text question")
     ask.add_argument("--owner", default="alice")
     ask.add_argument("--prompt",help="free-form request; mutually exclusive with --template")
-    ask.add_argument("--template",choices=("translate","summarize","explain-code"),help="quick task template")
+    ask.add_argument("--template",help="built-in template or signed plugin template plugin-id/template-name")
     ask.add_argument("--text",help="input text or code for a task template")
     ask.add_argument("--target-language",default="English",help="translation target language (default: English)")
     ask.add_argument("--privacy-mode", choices=("worker-visible", "tee", "confidential"), required=True,
                      help="must be explicit; tee is rejected, confidential requires fresh trusted attestation and currently fails before Worker decryption without a TEE runtime")
+    ask.add_argument("--min-model-quality",choices=("basic","standard","high"),default="basic",help="require a self-reported Worker model tier")
     ask.add_argument("--timeout", type=float, default=600)
     ask.add_argument("--chunk-size", type=int, default=4000, help="split long prompts into client-side pieces of at most this many characters")
     ask.add_argument("--redact-sensitive", action="store_true", help="mask common email/phone/ID/card/address/secret patterns locally; heuristics can miss sensitive data")
@@ -343,9 +359,42 @@ def main():
     takeover.add_argument("task_id")
     takeover.add_argument("--owner",default="alice")
 
+    plugin=sub.add_parser("plugin",help="manage signed declarative task-template plugins")
+    plugin_sub=plugin.add_subparsers(dest="plugin_action",required=True)
+    plugin_install=plugin_sub.add_parser("install",help="verify and install a signed template manifest")
+    plugin_install.add_argument("manifest",type=Path)
+    plugin_install.add_argument("--trusted-key",type=Path,required=True,help="out-of-band trusted Ed25519 publisher public key")
+    plugin_sub.add_parser("list",help="list installed signed plugins")
+    plugin_remove=plugin_sub.add_parser("remove",help="remove an installed template plugin")
+    plugin_remove.add_argument("plugin_id")
+
+    audit=sub.add_parser("audit",help="query or delete the local privacy audit history")
+    audit_sub=audit.add_subparsers(dest="audit_action",required=True)
+    audit_list=audit_sub.add_parser("list",help="show task IDs, assigned Workers, model tiers, and privacy flags")
+    audit_list.add_argument("--owner",default="alice")
+    audit_delete=audit_sub.add_parser("delete",help="delete the local privacy audit history")
+    audit_delete.add_argument("--owner",default="alice")
+
     args = parser.parse_args()
     try:
+        if args.command=="plugin":
+            registry=args.state_dir/"plugins"
+            if args.plugin_action=="install":
+                result=install_plugin(args.manifest,args.trusted_key,registry)
+                print(json.dumps({"installed":result["plugin_id"],"version":result["version"],"templates":[t["name"] for t in result["templates"]]},indent=2))
+            elif args.plugin_action=="list":
+                print(json.dumps(list_plugins(registry),ensure_ascii=False,indent=2))
+            elif args.plugin_action=="remove":
+                print(json.dumps({"removed":remove_plugin(registry,args.plugin_id)}))
+            return
         owner = getattr(args, "owner", "alice")
+        if args.command=="audit":
+            audit_log=PrivacyAuditLog(args.state_dir/owner)
+            if args.audit_action=="list":
+                print(json.dumps(audit_log.read(),ensure_ascii=False,indent=2))
+            else:
+                print(json.dumps({"deleted":audit_log.delete_all()}))
+            return
         args._allow_offline=(args.command=="ask")
         encryption_key, signing_key, identity = client_context(args, owner)
         if args.command == "grant-demo":

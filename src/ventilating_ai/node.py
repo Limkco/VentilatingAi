@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -15,6 +16,8 @@ from .crypto import (
 from .http_client import ApiClientError, request_json
 from .model_adapter import run_local_model
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
+from .quality import validate_profile
+from .node_updater import mark_update_healthy, recover_pending_update, update_node
 
 
 def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
@@ -28,9 +31,29 @@ def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
                         {"worker_id":worker_id,"proof":proof},identity=identity,ca_cert=ca_cert)[1]
 
 
+def _check_and_activate_update(manifest_url,public_key_path,state_dir):
+    from . import __version__
+    package=update_node(manifest_url,public_key_path,state_dir,__version__)
+    if package:
+        version=package.parent.name
+        print(f"[node] verified update {__version__} -> {version}; restarting from staged package",flush=True)
+        environment={**os.environ,"VAI_RELEASE_PATH":str(package.parent),"VAI_RELEASE_VERSION":version}
+        os.execvpe(sys.executable,[sys.executable,"-m","ventilating_ai.node",*sys.argv[1:]],environment)
+    return False
+
+
+def _activate_managed_release(state_dir):
+    current_env=os.environ.get("VAI_RELEASE_PATH")
+    package=recover_pending_update(state_dir,current_env)
+    if package and current_env!=str(package):
+        version=package.name
+        environment={**os.environ,"VAI_RELEASE_PATH":str(package),"VAI_RELEASE_VERSION":version}
+        os.execvpe(sys.executable,[sys.executable,"-m","ventilating_ai.node",*sys.argv[1:]],environment)
+
+
 def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
                 ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None, long_poll_seconds=3.0,
-                allow_simulated_confidential_execution=False):
+                allow_simulated_confidential_execution=False, model_quantization="unknown", model_quality_tier="basic"):
     identity = ("node", worker_id, signing_key)
     _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id,"wait_seconds":long_poll_seconds},
                                identity=identity, ca_cert=ca_cert)
@@ -57,6 +80,9 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
             "worker_id": worker_id,
             "result_digest": digest(result_bytes),
             "encrypted_result": encrypted,
+            "model_name":str(result.get("model","unknown")),
+            "quantization":model_quantization,
+            "quality_tier":model_quality_tier,
         }
         signed = {**fields, "signature": b64(signing_key.sign(canonical_json(fields)))}
         request_json(base_url, "POST", f"/v1/tasks/{task_id}/result", signed,
@@ -81,6 +107,12 @@ def main():
     parser.add_argument("--poll-interval", type=float, default=0.5)
     parser.add_argument("--long-poll-seconds", type=float, default=3.0, help="outbound task long-poll duration (0 disables long polling)")
     parser.add_argument("--ollama-model", help="local Ollama model tag; if unavailable, marked placeholder fallback is used")
+    parser.add_argument("--model-name",help="self-reported model identity for task admission; defaults to --ollama-model or placeholder-v1")
+    parser.add_argument("--model-quantization",default="unknown",help="self-reported quantization label, e.g. Q4_K_M")
+    parser.add_argument("--model-quality-tier",choices=("basic","standard","high"),default="basic",help="self-reported quality tier; coordinators can spot-check runtime results")
+    parser.add_argument("--auto-update-manifest",help="HTTPS signed update manifest URL; updates are staged and smoke-tested before switching")
+    parser.add_argument("--update-public-key",type=Path,help="pinned Ed25519 publisher key for node updates")
+    parser.add_argument("--update-check-interval",type=float,default=3600,help="seconds between signed update checks")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--model-timeout", type=float, default=120)
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
@@ -90,6 +122,14 @@ def main():
     parser.add_argument("--dashboard-port",type=int,default=8765)
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
+    _activate_managed_release(args.data_dir/args.worker_id)
+    if bool(args.auto_update_manifest)!=bool(args.update_public_key):
+        parser.error("--auto-update-manifest and --update-public-key must be used together")
+    if args.auto_update_manifest:
+        try:
+            _check_and_activate_update(args.auto_update_manifest,args.update_public_key,args.data_dir/args.worker_id)
+        except Exception as exc:
+            print(f"[node] signed update check/install failed; retaining current version ({type(exc).__name__})",flush=True)
     seed_entries = read_seed_entries(args.seeds_file)
     if args.coordinator and args.coordinator.rstrip("/") not in [e.url for e in seed_entries]:
         seed_entries.insert(0,Seed(args.coordinator.rstrip("/"),None,args.coordinator_fingerprint))
@@ -126,9 +166,17 @@ def main():
             print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
     if home_seed is None:
         raise SystemExit("No seed coordinator accepted node registration")
+    model_profile=validate_profile(args.model_name or args.ollama_model or "placeholder-v1",
+                                  args.model_quantization,args.model_quality_tier)
+    request_json(home_seed,"POST","/v1/workers/model-profile",
+                 {"worker_id":args.worker_id,**model_profile},
+                 identity=("node",args.worker_id,signing_key),ca_cert=args.ca_cert)
+    print(f"[{args.worker_id}] model profile published: {model_profile['model_name']} / {model_profile['quantization']} / {model_profile['quality_tier']} (self-reported)",flush=True)
+    mark_update_healthy(args.data_dir/args.worker_id)
     last_heartbeat = 0.0
     identity = ("node", args.worker_id, signing_key)
     last_attestation=0.0
+    last_update_check=time.monotonic()
     seed_cursor = 0
     dashboard_server=None
     if args.dashboard:
@@ -144,6 +192,12 @@ def main():
     try:
         while True:
             now = time.monotonic()
+            if args.auto_update_manifest and now-last_update_check>=max(60,args.update_check_interval):
+                try:
+                    _check_and_activate_update(args.auto_update_manifest,args.update_public_key,args.data_dir/args.worker_id)
+                except Exception as exc:
+                    print(f"[{args.worker_id}] update check failed; current version retained ({type(exc).__name__})",flush=True)
+                last_update_check=now
             if args.attestation_provider and now-last_attestation>=60:
                 try:
                     verify_seed(home_seed)
@@ -176,7 +230,8 @@ def main():
                     verify_seed(seed)
                     worked = process_one(seed, args.worker_id, encryption_key, signing_key,
                                          args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert,
-                                         args.long_poll_seconds,args.allow_simulated_confidential_execution)
+                                         args.long_poll_seconds,args.allow_simulated_confidential_execution,
+                                         args.model_quantization,args.model_quality_tier)
                 except (ApiClientError,FederationError):
                     continue
                 except Exception as exc:

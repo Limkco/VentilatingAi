@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.5.0 — proposed, 2026-12-16 (not yet released)
+## 0.6.0 — proposed, 2026-12-16 (not yet released)
+
+- Add self-reported model name, quantization and quality tiers, minimum-tier task admission, sampled runtime-profile comparison, and persistent downgrade on mismatch.
+- Add signed, declarative third-party task-template plugins with publisher-key pinning and no executable plugin code.
+- Add opt-in signed node package updates with HTTPS checks, SHA-256 and Ed25519 verification, staging/import smoke tests, atomic version activation, and startup rollback.
+- Add a client-local privacy audit history containing task/Worker/profile/redaction metadata without prompt or result content, plus list/delete commands.
+- Add v0.6.0 upgrade and operational boundary documentation.
+
+## 0.5.0 — 2026-12-16 (released)
 
 - Restrict reputation gains to eligible Workers on majority-verified audited tasks; same-device/network-group client activity and unaudited single-Worker tasks earn no reputation.
 - Add an encrypted per-client offline prompt outbox that retries queued asks when connectivity returns.
