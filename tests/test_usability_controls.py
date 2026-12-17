@@ -1,10 +1,14 @@
 import contextlib
 import io
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 from ventilating_ai.error_codes import HTTP_ERROR_CODES, error_code_for_status
-from ventilating_ai.idle_resources import IdleResourcePolicy
-from ventilating_ai.cli import VAIArgumentParser
+from ventilating_ai.idle_resources import IdleResourcePolicy,apply_worker_low_memory_profile
+from ventilating_ai.cli import VAIArgumentParser,apply_client_low_memory_profile
+from ventilating_ai.coordinator import Coordinator
 
 
 class ErrorCodeTests(unittest.TestCase):
@@ -27,6 +31,35 @@ class ErrorCodeTests(unittest.TestCase):
 
 
 class IdleResourcePolicyTests(unittest.TestCase):
+    def test_low_memory_profiles_apply_caps_without_relaxing_stricter_settings(self):
+        worker=SimpleNamespace(idle_cpu_percent_limit=5.0,idle_memory_limit_mb=256.0,
+                               idle_sleep_after=300.0,idle_sleep_seconds=15.0,
+                               long_poll_seconds=3.0,poll_interval=0.1,dashboard=True)
+        apply_worker_low_memory_profile(worker)
+        self.assertEqual(worker.idle_cpu_percent_limit,2.0)
+        self.assertEqual(worker.idle_memory_limit_mb,192.0)
+        self.assertEqual(worker.idle_sleep_after,60.0)
+        self.assertEqual(worker.long_poll_seconds,1.0)
+        self.assertEqual(worker.poll_interval,0.5)
+        self.assertFalse(worker.dashboard)
+        worker.idle_memory_limit_mb=96
+        apply_worker_low_memory_profile(worker)
+        self.assertEqual(worker.idle_memory_limit_mb,96)
+        client=SimpleNamespace(chunk_size=4000,merge_local_model="local-model")
+        apply_client_low_memory_profile(client)
+        self.assertEqual(client.chunk_size,1200)
+        self.assertIsNone(client.merge_local_model)
+
+    def test_coordinator_low_memory_sets_sqlite_cache_and_temp_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            coordinator=Coordinator(root/"db.sqlite3",root/"keys")
+            coordinator.low_memory=True
+            with coordinator.connect() as db:
+                self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0],-8192)
+                self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0],1)
+                self.assertEqual(db.execute("PRAGMA mmap_size").fetchone()[0],0)
+
     def test_idle_cpu_throttle_recommends_sleep_only_when_budget_is_exceeded(self):
         policy=IdleResourcePolicy(cpu_percent_limit=5,memory_limit_mb=256,
                                   sleep_after_seconds=300,sleep_seconds=15)

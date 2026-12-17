@@ -36,6 +36,23 @@ def resident_memory_bytes()->int|None:
         return None
 
 
+def apply_coordinator_low_memory_profile(coordinator):
+    coordinator.low_memory=True
+    return coordinator
+
+
+def apply_worker_low_memory_profile(args):
+    """Clamp Worker settings to a conservative footprint while honoring stricter limits."""
+    args.idle_cpu_percent_limit=min(args.idle_cpu_percent_limit,2.0)
+    args.idle_memory_limit_mb=min(args.idle_memory_limit_mb,192.0)
+    args.idle_sleep_after=min(args.idle_sleep_after,60.0)
+    args.idle_sleep_seconds=min(args.idle_sleep_seconds,20.0)
+    args.long_poll_seconds=min(args.long_poll_seconds,1.0)
+    args.poll_interval=max(args.poll_interval,0.5)
+    args.dashboard=False
+    return args
+
+
 class IdleResourcePolicy:
     """Throttle only while idle; memory limit is a fail-safe exit threshold."""
     def __init__(self,cpu_percent_limit=5.0,memory_limit_mb=256.0,

@@ -44,3 +44,30 @@ Every `/v1/*` HTTP error uses a stable `VAI-####` code; malformed JSON and unexp
 - Preserve the code when wording changes; do not reuse retired numbers for unrelated meanings.
 - Include tests for both the API error envelope and the user-facing remedy where applicable.
 - Avoid including prompts, decrypted task results, credentials, signatures, or private identity material in error messages/logs.
+
+## 中文速查
+
+| 编号 | 含义 | 建议处理 |
+|---|---|---|
+| `VAI-1100` | CLI 参数/配置错误 | 查看 `--help`，检查参数值和成对选项。 |
+| `VAI-1200` | 本地身份、状态或导出失败 | 检查路径、权限、磁盘空间；删除前确认备份。 |
+| `VAI-1400` | 请求字段无效 | 检查必填项、字段范围和签名内容。 |
+| `VAI-1401` | 身份认证失败 | 检查密钥、时钟、注册身份和种子指纹。 |
+| `VAI-1402` | 点数不足 | 查询余额、价格和所需 Worker 数；不要在生产使用演示赠点。 |
+| `VAI-1403` | 身份无权执行操作 | 使用任务所属 Client 或对应 Worker 身份。 |
+| `VAI-1404` | 资源不存在 | 核对 ID、归属 Coordinator 和数据是否已清理。 |
+| `VAI-1409` | 状态/容量冲突 | 先查任务状态、Worker 独立性、容量和重复请求。 |
+| `VAI-1410` | 任务/租约过期 | 新建任务或按恢复流程处理。 |
+| `VAI-1413` | 请求太大 | 缩小输入或拆分任务。 |
+| `VAI-1422` | 隐私模式/策略不支持 | 使用已支持模式；不要把软件模拟当作真实 TEE。 |
+| `VAI-1426` | 协议不兼容 | 升级 Client、Worker 或 Coordinator 并检查 `/v1/protocol`。 |
+| `VAI-1429` | 速率/容量限制 | 等待、降低并发或处理节点容量。 |
+| `VAI-1500` | Coordinator 内部错误 | 查服务日志；重试前确认任务和余额。 |
+| `VAI-1503` | Coordinator/网络不可达 | 检查 DNS、TLS、防火墙、种子服务和对等节点。 |
+| `VAI-5101` | 签名治理配置被拒绝 | 核对权威公钥、签名、生效时间和版本；不要删回滚保护。 |
+| `VAI-5102` | 种子身份/指纹校验失败 | 通过独立可信渠道核对 ID、URL 和指纹，切勿跳过校验。 |
+| `VAI-5201` | Worker 空闲 RSS 超过上限并退出 | 检查进程内存和主机容量；模型服务内存需另行测量。 |
+| `VAI-5202` | 自动休眠提示 | 无需操作；Worker 会醒来并恢复心跳和轮询。 |
+| `VAI-5300` | 单次 Worker/模型执行失败 | 检查模型适配器和本地模型；Worker 会继续运行。 |
+
+详尽原因、边界和恢复安全建议见上方英文表格。CLI 可用 `--lang zh` 或 `VAI_LANG=zh` 选择中文提示。
