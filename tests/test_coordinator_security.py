@@ -24,7 +24,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.client_sign_pub = public_pem(self.client_sign.public_key())
         self._register_client()
         self.workers = {}
-        for worker_id in ("worker-a", "worker-b"):
+        for worker_id in ("worker-a", "worker-b", "worker-c"):
             enc = load_or_create_rsa(root / worker_id / "enc")
             sign = load_or_create_signing(root / worker_id / "sign")
             device = load_or_create_signing(root / worker_id / "device")
@@ -77,13 +77,24 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             values=[r[0] for r in db.execute("SELECT reputation FROM workers ORDER BY worker_id")]
             balances=[r[0] for r in db.execute("SELECT balance FROM accounts WHERE account_id LIKE 'worker-%'")]
-        self.assertEqual(values,[0.0,0.0])
-        self.assertEqual(balances,[0,0])
+        self.assertEqual(values,[0.0,0.0,0.0])
+        self.assertEqual(balances,[0,0,0])
         self._create_task("new-worker-first")
         with self.assertRaises(ApiError) as caught:
             self._create_task("new-worker-second")
         self.assertEqual(caught.exception.status,409)
         self.assertIn("capacity",caught.exception.message)
+
+    def test_default_high_confidence_requires_three_distinct_workers(self):
+        with self.coord.connect() as db:
+            db.execute("UPDATE workers SET last_seen=? WHERE worker_id='worker-c'",(time.time()-120,))
+        with self.assertRaises(ApiError) as caught:
+            self._create_task("requires-three-workers")
+        self.assertEqual(caught.exception.status,409)
+        self.assertIn("three distinct",caught.exception.message)
+        with self.coord.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM tasks WHERE task_id='requires-three-workers'").fetchone())
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],20)
 
     def test_low_reputation_hourly_completion_limit_is_three(self):
         for index in range(3):
@@ -135,23 +146,40 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 401)
         self.assertIn("signature", caught.exception.message)
 
-    def test_audit_mismatch_refunds_and_decreases_reputation(self):
-        status, accepted = self._create_task("audit-mismatch")
+    def test_no_majority_refunds_escrow_and_decreases_reputation(self):
+        _, accepted = self._create_task("audit-mismatch")
         self.assertTrue(accepted["audit_required"])
+        self.assertEqual(accepted["fee"], 3)
+        self.assertEqual(len(accepted["assigned_workers"]), 3)
+        for index, worker_id in enumerate(accepted["assigned_workers"]):
+            with self.coord.connect() as db:
+                code, result = self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", worker_id, chr(97+index) * 64))
+            if index < 2:
+                self.assertEqual(code, 202)
+            else:
+                self.assertEqual(code, 200)
+                self.assertEqual(result["status"], "rejected")
         with self.coord.connect() as db:
-            self.assertEqual(self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", "worker-a", "a" * 64))[0], 202)
+            balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0]
+            reputations={r["worker_id"]:r["reputation"] for r in db.execute("SELECT worker_id,reputation FROM workers")}
+        self.assertEqual(balance,20)
+        for worker_id in accepted["assigned_workers"]:
+            self.assertLess(reputations[worker_id],0.5)
+
+    def test_majority_settles_two_rewards_and_refunds_dissenting_share(self):
+        _, accepted = self._create_task("majority-result")
+        workers=accepted["assigned_workers"]
+        digests=["a"*64,"a"*64,"b"*64]
+        for index, worker_id in enumerate(workers):
+            with self.coord.connect() as db:
+                code,result=self.coord.submit_result(db,"majority-result",self._signed_result("majority-result",worker_id,digests[index]))
+        self.assertEqual(code,200)
+        self.assertEqual(result["status"],"complete")
         with self.coord.connect() as db:
-            code, result = self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", "worker-b", "b" * 64))
-            self.assertEqual(code, 200)
-            self.assertEqual(result["status"], "rejected")
-        with self.coord.connect() as db:
-            balances = {r["account_id"]: r["balance"] for r in db.execute("SELECT account_id,balance FROM accounts")}
-            reputations = {r["worker_id"]: r["reputation"] for r in db.execute("SELECT worker_id,reputation FROM workers")}
-            task_status = db.execute("SELECT status FROM tasks WHERE task_id=?", ("audit-mismatch",)).fetchone()[0]
-        self.assertEqual(task_status, "rejected")
-        self.assertEqual(balances[self.owner], 20)
-        self.assertLess(reputations["worker-a"], 1.0)
-        self.assertLess(reputations["worker-b"], 1.0)
+            balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0]
+            rewards={wid:db.execute("SELECT balance FROM accounts WHERE account_id=?",(wid,)).fetchone()[0] for wid in workers}
+        self.assertEqual(balance,18)  # three-point escrow, one-point refund, two awarded credits
+        self.assertEqual(sum(rewards.values()),2)
 
     def test_unsupported_privacy_mode_fails_closed_before_escrow(self):
         for task_id, mode in (("tee-request", "tee"), ("confidential", "confidential")):

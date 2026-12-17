@@ -104,7 +104,7 @@ class ApiError(Exception):
 
 class Coordinator:
     def __init__(self, database: Path, data_dir: Path, allow_dev_faucet=False,
-                 audit_probability=0.5, task_timeout=300, coordinator_id="coord-local",
+                 audit_probability=1.0, task_timeout=300, coordinator_id="coord-local",
                  public_url="http://127.0.0.1:8787", peers=None, peer_fingerprints=None, peer_ids_by_url=None):
         database.parent.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -718,11 +718,17 @@ class Coordinator:
         for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url FROM remote_workers WHERE last_seen>?",(now-45,)):
             if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}: candidates.append(dict(row))
         if not candidates: raise ApiError(409,"no eligible online workers: check worker availability, envelopes, and admission capacity")
-        workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')",(c["worker_id"],)).fetchone()[0] for c in candidates}
+        workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND (t.status IN ('pending','running') OR (t.status='complete' AND t.created_at>?))",(c["worker_id"],now-3600)).fetchone()[0] for c in candidates}
         random.shuffle(candidates); candidates.sort(key=lambda c:workloads[c["worker_id"]])
+        if self.audit_probability >= 1.0 and len(candidates) < 3:
+            raise ApiError(409,"default majority verification requires three distinct online workers")
         selected=[(candidates[0],"primary")]
         audit=len(candidates)>1 and random.random()<self.audit_probability
-        if audit: selected.append((next((c for c in candidates if c["worker_id"]!=candidates[0]["worker_id"]),None),"auditor"))
+        if self.audit_probability >= 1.0:
+            selected.extend((candidate, f"auditor_{index}") for index,candidate in enumerate(candidates[1:3],1))
+            audit=True
+        elif audit:
+            selected.append((next(c for c in candidates if c["worker_id"]!=candidates[0]["worker_id"]),"auditor"))
         fee=len(selected)
         self.ensure_account(db,owner)
         balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(owner,)).fetchone()[0]
@@ -825,34 +831,48 @@ class Coordinator:
         db.execute("UPDATE task_workers SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",(json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
         assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url FROM task_workers WHERE task_id=?",(task_id,)).fetchall()
         declaration=json.loads(row["declaration_json"]) if row["declaration_json"] else None
+        winners=[]
+        settled_amount=1
         if row["audit_required"]:
             if any(a["state"]!="submitted" for a in assignments):
                 self.replicate_task(db,task_id,declaration)
-                return 202,{"task_id":task_id,"status":"running","message":"waiting for audit result"}
-            if len({a["result_digest"] for a in assignments})!=1:
-                db.execute("UPDATE tasks SET status='rejected',error='independent result digests differ' WHERE task_id=?",(task_id,))
+                return 202,{"task_id":task_id,"status":"running","message":"waiting for independent results"}
+            from collections import Counter
+            counts=Counter(a["result_digest"] for a in assignments)
+            winning_digest,count=counts.most_common(1)[0]
+            if count <= len(assignments)//2:
+                db.execute("UPDATE tasks SET status='rejected',error='no majority result digest' WHERE task_id=?",(task_id,))
                 db.execute("UPDATE task_workers SET state='rejected',envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
                 db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(row["escrow"],row["owner_id"]))
-                for a in assignments: self.adjust_reputation(db,a["worker_id"],-0.15,task_id)
-                self.add_event(db,"task_rejected",{"task_id":task_id,"reason":"audit_digest_mismatch","refunded":row["escrow"]})
+                for assignment in assignments: self.adjust_reputation(db,assignment["worker_id"],-0.15,task_id)
+                self.add_event(db,"task_rejected",{"task_id":task_id,"reason":"no_majority_digest","refunded":row["escrow"]})
                 self.replicate_task(db,task_id,declaration)
                 for url in self.peers:
                     self.enqueue_federation(db,url,"/v1/federation/replica-delete",{"task_id":task_id})
                 db.execute("UPDATE tasks SET declaration_json=NULL WHERE task_id=?",(task_id,))
                 return 200,{"task_id":task_id,"status":"rejected","refunded":row["escrow"]}
-            for a in assignments:
-                self.adjust_reputation(db,a["worker_id"],0.02,task_id)
-                self.award_worker(db,task_id,a["worker_id"],a["worker_coord_url"])
+            winners=[a for a in assignments if a["result_digest"]==winning_digest]
+            losers=[a for a in assignments if a["result_digest"]!=winning_digest]
+            for assignment in winners:
+                self.adjust_reputation(db,assignment["worker_id"],0.02,task_id)
+                self.award_worker(db,task_id,assignment["worker_id"],assignment["worker_coord_url"])
+            for assignment in losers:
+                self.adjust_reputation(db,assignment["worker_id"],-0.15,task_id)
+            settled_amount=len(winners)
+            refund=max(0,row["escrow"]-settled_amount)
+            if refund:
+                db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(refund,row["owner_id"]))
+            primary=next((a for a in winners if a["role"]=="primary"),winners[0])
         else:
+            primary=next(a for a in assignments if a["role"]=="primary")
             self.adjust_reputation(db,worker_id,0.02,task_id)
             self.award_worker(db,task_id,worker_id,row["worker_coord_url"])
-        primary=next(a for a in assignments if a["role"]=="primary")
         db.execute("UPDATE tasks SET status='complete',result_json=? WHERE task_id=?",(primary["result_json"],task_id))
         db.execute("UPDATE task_workers SET envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
-        self.add_event(db,"task_settled",{"task_id":task_id,"workers":[a["worker_id"] for a in assignments],"amount":row["escrow"]})
+        self.add_event(db,"task_settled",{"task_id":task_id,"workers":[a["worker_id"] for a in assignments],"amount":settled_amount,"refund":max(0,row["escrow"]-settled_amount),"majority":bool(row["audit_required"])})
         self.replicate_task(db,task_id,declaration)
         db.execute("UPDATE tasks SET declaration_json=NULL WHERE task_id=?",(task_id,))
-        return 200,{"task_id":task_id,"status":"complete","settled":row["escrow"]}
+        return 200,{"task_id":task_id,"status":"complete","settled":settled_amount,"refunded":max(0,row["escrow"]-settled_amount)}
 
     def ack_result(self, db, task_id, body, principal):
         row=db.execute("SELECT owner_id,status FROM tasks WHERE task_id=?",(task_id,)).fetchone()
@@ -932,7 +952,7 @@ def main():
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))
-    parser.add_argument("--allow-dev-faucet",action="store_true",default=os.environ.get("VAI_ALLOW_DEV_FAUCET","0")=="1"); parser.add_argument("--audit-probability",type=float,default=0.5)
+    parser.add_argument("--allow-dev-faucet",action="store_true",default=os.environ.get("VAI_ALLOW_DEV_FAUCET","0")=="1"); parser.add_argument("--audit-probability",type=float,default=1.0,help="default 1.0 requires three workers and a majority; lower values explicitly opt into weaker/cheaper verification")
     parser.add_argument("--task-timeout",type=float,default=300); parser.add_argument("--tls-cert",type=Path); parser.add_argument("--tls-key",type=Path)
     parser.add_argument("--coordinator-id",default="coord-local"); parser.add_argument("--public-url")
     parser.add_argument("--peers-file",type=Path,help="lines: URL COORDINATOR_ID sha256:PUBLIC_KEY_FINGERPRINT")
