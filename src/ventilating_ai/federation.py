@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .crypto import canonical_json, load_ed25519_public, public_pem
+from .protocol import PROTOCOL_VERSION
 
 
 class FederationError(RuntimeError):
@@ -134,7 +135,7 @@ def verify_coordinator_pin(base_url: str, expected_fingerprint: str | None, ca_c
             raise FederationError("remote seed is missing a pinned public-key fingerprint")
         return
     context = ssl.create_default_context(cafile=str(ca_cert) if ca_cert else None)
-    req = Request(base_url.rstrip("/") + "/v1/coordinator/public-key", headers={"Accept": "application/json"})
+    req = Request(base_url.rstrip("/") + "/v1/coordinator/public-key", headers={"Accept": "application/json","X-VAI-Protocol":str(PROTOCOL_VERSION)})
     try:
         with urlopen(req, timeout=timeout, context=context) as response:
             payload = json.loads(response.read().decode())
@@ -151,7 +152,8 @@ def verify_coordinator_pin(base_url: str, expected_fingerprint: str | None, ca_c
 def post_json(base_url: str, path: str, payload: dict, private_key: Ed25519PrivateKey,
               coordinator_id: str, timeout=3.0):
     body = canonical_json(payload)
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "X-VAI-Protocol":str(PROTOCOL_VERSION)}
     headers.update(federation_headers(private_key, "POST", path, body, coordinator_id))
     request = Request(base_url.rstrip("/") + path, data=body, method="POST", headers=headers)
     context = ssl.create_default_context()

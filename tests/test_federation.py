@@ -1,6 +1,8 @@
 import json
 import threading
 import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,6 +74,16 @@ class FederatedCoordinatorTests(unittest.TestCase):
         for thread in self.threads:
             thread.join(timeout=2)
         self.temp.cleanup()
+
+    def test_protocol_mismatch_returns_upgrade_required_and_supported_protocols(self):
+        request=Request(self.a.public_url+"/v1/protocol",headers={"X-VAI-Protocol":"99"})
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(request,timeout=2)
+        self.assertEqual(caught.exception.code,426)
+        payload=json.loads(caught.exception.read().decode("utf-8"))
+        self.assertEqual(payload["code"],"protocol_incompatible")
+        self.assertIn(1,payload["supported_protocols"])
+        self.assertEqual(payload["required_protocol"],1)
 
     def test_replica_delete_is_scoped_to_authenticated_origin(self):
         with self.b.connect() as db:

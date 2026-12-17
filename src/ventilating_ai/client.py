@@ -22,6 +22,8 @@ from .chunk_merge import merge_chunk_results
 from .offline_queue import OfflineQueue
 from .plugins import install_plugin, list_plugins, remove_plugin, render_plugin_template
 from .privacy_audit import PrivacyAuditLog
+from .governance import verify_and_store_peer_governance
+from .privacy_export import export_and_delete_user_data
 
 
 def coordinator_entries(args):
@@ -60,9 +62,18 @@ def client_context(args, owner):
     for entry in coordinator_entries(args):
         try:
             url=verify_seed(args,entry)
+            _,governance=request_json(url,"GET","/v1/network/parameters",ca_cert=args.ca_cert)
+            try:
+                verify_and_store_peer_governance(governance,args.governance_public_key,state_dir)
+            except (ValueError,OSError) as exc:
+                raise SystemExit(f"Coordinator network governance rejected: {exc}") from exc
             request_json(url, "POST", "/v1/clients/register", registration, ca_cert=args.ca_cert)
             registered += 1
-        except (ApiClientError,FederationError):
+        except ApiClientError as exc:
+            if "HTTP 426" in str(exc):
+                raise SystemExit(friendly_api_error(exc)) from exc
+            continue
+        except FederationError:
             continue
     if not registered and not getattr(args,"_allow_offline",False):
         raise SystemExit("No seed coordinator is reachable for client registration")
@@ -76,7 +87,11 @@ def request_any(args, method, path, payload, identity):
             url=verify_seed(args,entry)
             _, result = request_json(url, method, path, payload, identity=identity, ca_cert=args.ca_cert)
             return url, result
-        except (ApiClientError,FederationError) as exc:
+        except ApiClientError as exc:
+            if "HTTP 426" in str(exc):
+                raise
+            last_error = exc
+        except FederationError as exc:
             last_error = exc
     raise last_error or ApiClientError("no coordinator seeds configured")
 
@@ -89,6 +104,8 @@ def friendly_api_error(exc):
         return "请求触发速率/节点容量限制：稍后重试，或减少并发任务。"
     if "HTTP 422" in text:
         return "当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
+    if "HTTP 426" in text or "protocol_incompatible" in text:
+        return "协议版本不兼容：升级客户端、Worker 或 Coordinator，并确认双方支持相同 API protocol。"
     if "HTTP 401" in text or "fingerprint" in text.lower():
         return "身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
     if "HTTP 409" in text and any(marker in text.lower() for marker in ("capacity","eligible","attestation","distinct devices","network addresses")):
@@ -151,7 +168,12 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
     while time.monotonic() < deadline:
         try:
             status_url, status = get_status(args, task_id, args.owner, identity)
-        except (ApiClientError,FederationError):
+        except ApiClientError as exc:
+            if "HTTP 426" in str(exc):
+                raise
+            time.sleep(args.poll_interval)
+            continue
+        except FederationError:
             time.sleep(args.poll_interval)
             continue
         if status["status"] == "complete":
@@ -320,6 +342,7 @@ def main():
     parser.add_argument("--seeds-file", type=Path, help="seed lines: URL COORDINATOR_ID SHA256_FINGERPRINT")
     parser.add_argument("--state-dir", type=Path, default=Path(".vai/clients"))
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
+    parser.add_argument("--governance-public-key",type=Path,help="pinned Ed25519 network-parameter authority key")
     sub = parser.add_subparsers(dest="command", required=True)
 
     grant = sub.add_parser("grant-demo", help="request development-only demo points")
@@ -368,12 +391,23 @@ def main():
     plugin_remove=plugin_sub.add_parser("remove",help="remove an installed template plugin")
     plugin_remove.add_argument("plugin_id")
 
+    export_data=sub.add_parser("export-and-delete",help="export all local data for an owner, then delete its local identity, audit history, and state")
+    export_data.add_argument("--owner",default="alice")
+    export_data.add_argument("--output",type=Path,help="destination ZIP (default: ./vai-export-<owner>.zip)")
+
     audit=sub.add_parser("audit",help="query or delete the local privacy audit history")
     audit_sub=audit.add_subparsers(dest="audit_action",required=True)
     audit_list=audit_sub.add_parser("list",help="show task IDs, assigned Workers, model tiers, and privacy flags")
     audit_list.add_argument("--owner",default="alice")
     audit_delete=audit_sub.add_parser("delete",help="delete the local privacy audit history")
     audit_delete.add_argument("--owner",default="alice")
+
+    report=sub.add_parser("report",help="report a completed Worker result for coordinator review")
+    report.add_argument("task_id")
+    report.add_argument("--worker-id",required=True)
+    report.add_argument("--reason",choices=("incorrect_result","unsafe_output","policy_violation","other"),required=True)
+    report.add_argument("--details",default="")
+    report.add_argument("--owner",default="alice")
 
     args = parser.parse_args()
     try:
@@ -388,6 +422,11 @@ def main():
                 print(json.dumps({"removed":remove_plugin(registry,args.plugin_id)}))
             return
         owner = getattr(args, "owner", "alice")
+        if args.command=="export-and-delete":
+            destination=args.output or Path(f"vai-export-{owner}.zip")
+            result=export_and_delete_user_data(args.state_dir,owner,destination)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            return
         if args.command=="audit":
             audit_log=PrivacyAuditLog(args.state_dir/owner)
             if args.audit_action=="list":
@@ -400,6 +439,10 @@ def main():
         if args.command == "grant-demo":
             _, result = request_any(args, "POST", "/v1/dev/grant", {"account_id": owner, "amount": args.amount}, identity)
             print(json.dumps(result, indent=2))
+        elif args.command=="report":
+            payload={"owner_id":owner,"worker_id":args.worker_id,"reason_code":args.reason,"details":args.details}
+            _,result=request_any(args,"POST",f"/v1/tasks/{quote(args.task_id)}/report",payload,identity)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
         elif args.command == "balance":
             _, result = request_any(args, "GET", f"/v1/accounts/{quote(owner)}/balance", None, identity)
             print(json.dumps(result, indent=2))

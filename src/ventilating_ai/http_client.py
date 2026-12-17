@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .crypto import b64, canonical_json, digest
+from .protocol import PROTOCOL_VERSION
 
 
 class ApiClientError(RuntimeError):
@@ -38,7 +39,8 @@ def auth_headers(method, target, body: bytes, role: str, key_id: str, signing_ke
 
 def request_json(base_url: str, method: str, path: str, payload=None, *, identity=None, ca_cert=None):
     data = b"" if payload is None else canonical_json(payload)
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "X-VAI-Protocol":str(PROTOCOL_VERSION)}
     if identity is not None:
         role, key_id, signing_key = identity
         headers.update(auth_headers(method, path, data, role, key_id, signing_key))
