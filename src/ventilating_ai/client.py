@@ -19,6 +19,7 @@ from .http_client import ApiClientError, request_json
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 from .privacy import chunk_text, partition_worker_groups, redact_sensitive, restore_sensitive
 from .chunk_merge import merge_chunk_results
+from .offline_queue import OfflineQueue
 
 
 def coordinator_entries(args):
@@ -61,7 +62,7 @@ def client_context(args, owner):
             registered += 1
         except (ApiClientError,FederationError):
             continue
-    if not registered:
+    if not registered and not getattr(args,"_allow_offline",False):
         raise SystemExit("No seed coordinator is reachable for client registration")
     return encryption_key, signing_key, ("client", owner, signing_key)
 
@@ -156,6 +157,9 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
             if digest(result_bytes) != result_record["result_digest"]:
                 raise SystemExit("Result plaintext digest does not match signed digest")
             result = json.loads(result_bytes.decode("utf-8"))
+            if status.get("settlement_pending"):
+                accepted["settlement_pending"]=True
+                accepted["recovered_by"]=status.get("recovered_by")
             request_json(status_url, "POST", f"/v1/tasks/{quote(task_id)}/ack", {"owner_id": args.owner},
                          identity=identity, ca_cert=args.ca_cert)
             return result, accepted
@@ -186,6 +190,13 @@ def resolve_task_prompt(args):
     return prompt
 
 
+def _queue_item(args):
+    return {"prompt":args.prompt,"privacy_mode":args.privacy_mode,"chunk_size":args.chunk_size,
+            "redact_sensitive":args.redact_sensitive,"timeout":args.timeout,
+            "merge_local_model":args.merge_local_model,"merge_ollama_url":args.merge_ollama_url,
+            "merge_timeout":args.merge_timeout,"poll_interval":args.poll_interval}
+
+
 def command_ask(args, encryption_key, signing_key, identity):
     original = args.prompt
     masked, mapping = redact_sensitive(original) if args.redact_sensitive else (original, {})
@@ -205,7 +216,36 @@ def command_ask(args, encryption_key, signing_key, identity):
         except (ApiClientError,FederationError):
             continue
     if base_url is None:
-        raise SystemExit("No coordinator seed is reachable")
+        if getattr(args,"_skip_outbox",False):
+            raise SystemExit("Offline queue remains pending: no coordinator seed is reachable")
+        outbox=OfflineQueue(args.state_dir/args.owner)
+        outbox.enqueue(_queue_item(args))
+        print(f"Coordinator offline; prompt encrypted and queued at {outbox.queue_path}. It will retry automatically on the next ask when a seed is reachable.")
+        return
+    if not getattr(args,"_skip_outbox",False):
+        import copy
+        outbox=OfflineQueue(args.state_dir/args.owner)
+        uncertain=sum(1 for _,item in outbox.pending() if item.get("delivery_state")=="attempting")
+        if uncertain:
+            print(f"{uncertain} queued item(s) have an uncertain prior delivery; they will not be replayed automatically. Check task status before manually retrying.")
+        while outbox.ready():
+            index,item=outbox.ready()[0]
+            queued=copy.copy(args)
+            for key,value in item.items():
+                setattr(queued,key,value)
+            queued._skip_outbox=True
+            queued._outbox_claim=(outbox,index)
+            try:
+                command_ask(queued,encryption_key,signing_key,identity)
+            except SystemExit:
+                if getattr(queued,"_outbox_attempted",False):
+                    print("Queued ask may have been submitted; item retained as uncertain and will not be auto-replayed. Check task status before any manual retry.")
+                else:
+                    print("Offline outbox retry paused before submission; queued prompt retained for the next invocation.")
+                break
+            else:
+                outbox.remove(index)
+                print(f"Sent and removed one queued prompt; {len(outbox.ready())} ready item(s) remain.")
     try:
         # Reserve disjoint worker groups before transmitting any chunk. A Worker is never
         # given two fragments from the same request, even when an operator has few nodes.
@@ -216,10 +256,17 @@ def command_ask(args, encryption_key, signing_key, identity):
         print(f"Client-side redaction: {len(mapping)} distinct value(s) masked; review that patterns caught the sensitive fields you intended.")
     results = []
     assigned = set()
+    claim=getattr(args,"_outbox_claim",None)
+    if claim:
+        claim[0].mark_attempting(claim[1])
+        args._outbox_attempted=True
+        args._outbox_claim=None
     for index, chunk in enumerate(chunks, 1):
         result, accepted = _submit_and_wait(args, encryption_key, signing_key, identity,
                                             chunk, index, len(chunks), base_url, worker_groups[index-1])
         results.append(_restore_result(result, mapping))
+        if accepted.get("settlement_pending"):
+            print("Recovered from a replica: result is available, but escrow/reputation settlement is pending manual origin reconciliation.")
         assigned.update(accepted.get("assigned_workers", []))
     if len(results)==1:
         final_result=results[0]
@@ -292,9 +339,14 @@ def main():
     status.add_argument("task_id")
     status.add_argument("--owner", default="alice")
 
+    takeover=sub.add_parser("takeover",help="manually resume an unfinished task at a pinned replica after origin failure")
+    takeover.add_argument("task_id")
+    takeover.add_argument("--owner",default="alice")
+
     args = parser.parse_args()
     try:
         owner = getattr(args, "owner", "alice")
+        args._allow_offline=(args.command=="ask")
         encryption_key, signing_key, identity = client_context(args, owner)
         if args.command == "grant-demo":
             _, result = request_any(args, "POST", "/v1/dev/grant", {"account_id": owner, "amount": args.amount}, identity)
@@ -314,6 +366,11 @@ def main():
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
             command_ask(args, encryption_key, signing_key, identity)
+        elif args.command == "takeover":
+            _,result=request_any(args,"POST",f"/v1/tasks/{quote(args.task_id)}/takeover",{"owner_id":owner},identity)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            if result.get("settlement_pending"):
+                print("Takeover only resumes execution; it does not settle/refund points or reputation.")
         elif args.command == "status":
             _, status = get_status(args, args.task_id, owner, identity)
             print(json.dumps(status, ensure_ascii=False, indent=2))
