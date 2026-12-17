@@ -8,3 +8,11 @@
 - Add bounded outbound worker long polling for NAT-friendly home-node operation.
 - Print task result, remaining point balance, and assigned worker reputation from one client command; improve actionable error messages.
 - Add package version metadata, release notes, CI tests, and README quick-start diagram.
+
+## 0.4.0 — 2026-12-16
+
+- Add Linux/macOS Bash and Windows PowerShell node installers with pinned-seed validation, isolated Python environments, persistent identities, optional Ollama detection, and direct network registration.
+- Add a loopback-only, read-only contribution dashboard and authenticated per-worker statistics for completed work, earned points, and reputation changes.
+- Add client templates for translation, summarization, and code explanation while preserving free-form prompts.
+- Publish anonymous coordinator health aggregates: live worker count and 24-hour task completion rate without task, account, or node identifiers.
+- Document the 0.3.0 to 0.4.0 upgrade and data/key preservation requirements.

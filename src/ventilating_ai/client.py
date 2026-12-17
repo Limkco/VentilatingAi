@@ -165,6 +165,27 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
     raise SystemExit(f"Timed out waiting for task {task_id}; inspect it with the status command")
 
 
+def resolve_task_prompt(args):
+    """Build one of the supported task templates without changing input data."""
+    template=getattr(args,"template",None)
+    text=getattr(args,"text",None)
+    prompt=getattr(args,"prompt",None)
+    if template:
+        if not text or prompt:
+            raise ValueError("a template requires --text and cannot be combined with --prompt")
+        if template=="translate":
+            language=getattr(args,"target_language","English") or "English"
+            return f"Translate the following text into {language}. Preserve meaning and tone. Return only the translation.\n\n{text}"
+        if template=="summarize":
+            return f"Summarize the following text in a concise, faithful way. Keep key facts and decisions; do not invent details.\n\n{text}"
+        if template=="explain-code":
+            return f"Explain the following code in clear, beginner-friendly Chinese. Describe its purpose, important steps, inputs, outputs, and notable risks. Do not execute it.\n\n{text}"
+        raise ValueError("unknown task template")
+    if not prompt or text:
+        raise ValueError("provide --prompt, or select --template and provide --text")
+    return prompt
+
+
 def command_ask(args, encryption_key, signing_key, identity):
     original = args.prompt
     masked, mapping = redact_sensitive(original) if args.redact_sensitive else (original, {})
@@ -253,7 +274,10 @@ def main():
 
     ask = sub.add_parser("ask", help="submit one encrypted text question")
     ask.add_argument("--owner", default="alice")
-    ask.add_argument("--prompt", required=True)
+    ask.add_argument("--prompt",help="free-form request; mutually exclusive with --template")
+    ask.add_argument("--template",choices=("translate","summarize","explain-code"),help="quick task template")
+    ask.add_argument("--text",help="input text or code for a task template")
+    ask.add_argument("--target-language",default="English",help="translation target language (default: English)")
     ask.add_argument("--privacy-mode", choices=("worker-visible", "tee", "confidential"), required=True,
                      help="must be explicit; tee is rejected, confidential requires fresh trusted attestation and currently fails before Worker decryption without a TEE runtime")
     ask.add_argument("--timeout", type=float, default=600)
@@ -285,6 +309,10 @@ def main():
             _, result=request_any(args,"GET",f"/v1/workers/{quote(args.worker_id)}/balance",None,identity)
             print(json.dumps(result,indent=2))
         elif args.command == "ask":
+            try:
+                args.prompt=resolve_task_prompt(args)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             command_ask(args, encryption_key, signing_key, identity)
         elif args.command == "status":
             _, status = get_status(args, args.task_id, owner, identity)

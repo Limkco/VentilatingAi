@@ -1,4 +1,4 @@
-# VentilatingAI 0.3.0
+# VentilatingAI 0.4.0
 
 > **执行逻辑链**
 >
@@ -55,6 +55,40 @@ python -m ventilating_ai.client --coordinator http://127.0.0.1:8787 \
 查看用户余额、节点信誉/状态或节点获点余额：`balance --owner alice`、`workers`、`worker-balance --owner alice --worker-id worker-a`（这些子命令前同样传入上面的 `--coordinator` 和 `--seeds-file` 全局参数）。关闭容器但保留数据卷：`docker compose down`；慎用 `-v`，它会删除卷内余额和协调器密钥。运行两协调器结算演示：`./scripts/demo_federation.sh`。
 
 > 当前执行环境没有 Docker，因此 Compose 启动与两容器演示未实际运行；只验证了 Compose YAML 格式。真实部署请使用有效 TLS 证书、可互通的 HTTPS URL 和安全备份的协调器身份密钥。
+
+## 一键安装家庭节点（0.4.0）
+
+节点安装器会检查 Python/Git、校验运营方提供的 pinned seed 文件、创建隔离虚拟环境和节点身份密钥、检测本机 Ollama，然后连接 Coordinator 注册并启动节点。安装命令**必须使用你通过可信渠道取得的 seeds 文件**（每行 `URL COORDINATOR_ID SHA256_FINGERPRINT`）；切勿从未验证的网络端点盲信任指纹。密钥和状态保存在用户目录：Linux/macOS `~/.local/share/ventilatingai`，Windows `%LOCALAPPDATA%\VentilatingAI`。
+
+Linux/macOS（需 Python 3.10+、Git、curl；Ollama 可选）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Limkco/VentilatingAi/main/scripts/install_node.sh | bash -s -- --seeds-file "$HOME/seeds.txt" --worker-id my-node --ollama-model qwen2.5:3b
+```
+
+不使用模型时可省略 `--ollama-model`，节点会标明 placeholder 回退，不会冒充真实推理。运行中的节点面板仅监听本机 `http://127.0.0.1:8765/`，显示完成任务数、点数余额和信誉变化。
+
+Windows PowerShell（先安装 Git for Windows 和 Python 3.10+）：
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/Limkco/VentilatingAi/main/scripts/install_node.ps1 -OutFile "$env:TEMP\vai-install.ps1"; & "$env:TEMP\vai-install.ps1" -SeedsFile "$HOME\seeds.txt" -WorkerId my-node -OllamaModel qwen2.5:3b
+```
+
+macOS/Linux 可直接使用 bash 安装脚本；Windows 使用 PowerShell 版本。安装器在加入网络前验证 seed 指纹格式，但用户仍应通过独立可信渠道核对 seed 文件内容。家庭节点只需出站网络，不需开放入站端口。公网 Coordinator 应使用 HTTPS 与有效证书。
+
+## 公共网络健康
+
+`GET /v1/network/health` 无需身份认证，只返回匿名在线节点数、近 24 小时任务完成率及聚合计数；不含任务 ID、账户/节点 ID、提示词或结果。任务成功率是此 Coordinator 数据库范围内的聚合视图，不是全网共识指标。
+
+## 常用任务模板
+
+客户端 `ask` 提供翻译、摘要和代码解释快捷模板：
+
+```bash
+python -m ventilating_ai.client --coordinator https://coord.example --seeds-file seeds.txt ask --owner alice --privacy-mode worker-visible --template translate --target-language Japanese --text "Hello, world"
+python -m ventilating_ai.client --coordinator https://coord.example --seeds-file seeds.txt ask --owner alice --privacy-mode worker-visible --template summarize --text "长文内容…"
+python -m ventilating_ai.client --coordinator https://coord.example --seeds-file seeds.txt ask --owner alice --privacy-mode worker-visible --template explain-code --text 'print("hello")'
+```
 
 ## 家庭宽带节点如何加入（NAT 友好）
 
