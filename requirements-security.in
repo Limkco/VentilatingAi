@@ -1,0 +1,4 @@
+# Security and SBOM tooling. These are not runtime dependencies.
+pip-audit==2.10.1
+cyclonedx-bom==9.0.2
+pip-tools==7.5.2

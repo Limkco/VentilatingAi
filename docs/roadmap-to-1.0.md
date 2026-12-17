@@ -1,6 +1,6 @@
 # Roadmap to 1.0
 
-**Status:** v0.7.0 has been merged and released. The v0.8.0 development line is focused on operational usability: an end-to-end smoke workflow, actionable error codes, and idle Worker resource controls. No 1.0 date is promised. A release number is not a production-readiness claim.
+**Status:** v0.8.0 and v0.9.0 have been released. The v0.9.0 release prepares testnet operations and usability controls; it does not claim that a 10-operator testnet, external security audit, reproducible release process, production TEE, consensus, or independent cross-network validation has completed. v0.9.1 preparation tracks audit-package, dependency supply-chain, and release-artifact work. No 1.0 date is promised. A release number is not a production-readiness claim.
 
 ## 1.0 exit criteria
 
@@ -44,7 +44,8 @@ A 1.0 candidate is acceptable only when all of the following have evidence in a 
 | Release | Gate | Acceptance evidence |
 |---|---|---|
 | 0.8.0 | Usability and local operations — released | Smoke script covers package install, Worker registration, audited task completion, balances, and export/delete; error-code handbook matches API responses; idle target is ≤5% sampled CPU and ≤256 MiB RSS on the reference Linux environment; after 5 idle minutes the Worker sleeps in 15-second intervals and wakes before the 30-second liveness expiry. A Worker over its configured RSS ceiling exits so the OS can reclaim memory. These are implementation targets, not long-duration certification. |
-| 0.9.0 | Testnet preparation and hardening — in progress | Ten independently operated test nodes complete onboarding and synthetic task settlement; seed on-call and cleanup runbooks are exercised; telemetry remains opt-in and payloads pass privacy review; English/Chinese CLI messages and plain/low-memory modes pass accessibility and compatibility tests; external review findings have owners and severity. |
+| 0.9.0 | Testnet preparation — released | Runbooks, opt-in telemetry, English/Chinese CLI prompts, plain/low-memory controls, and gate documentation shipped. Release/CI tests passed; this does not mean ten independent nodes completed a testnet. |
+| 0.9.1 | Audit and release-process preparation — planned | External audit package and known-limitations register ready for engagement; pinned dependency locks, SBOM and vulnerability-scan CI, two-build comparison and SHA-256 release process exercised; recruitment copy reviewed but not published. See [`v0.9.1 checklist`](roadmap-v0.9.1.md), [`audit package`](security-audit-package.md), [`supply-chain procedure`](supply-chain-and-reproducible-builds.md), and [`unpublished recruitment draft`](testnet-recruitment-draft.md). No completed external audit is implied. |
 | 1.0.0 | Production acceptance | All six exit criteria above have release evidence, including real TEE, consensus properties, and independent cross-network tests. |
 
 ## v0.9.0: final checklist before 1.0

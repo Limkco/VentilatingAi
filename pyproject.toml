@@ -8,7 +8,7 @@ version = "0.9.0"
 description = "Self-hosted federated text inference with signed settlement"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["cryptography>=42.0,<47"]
+dependencies = ["cryptography>=50.0.2,<51"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

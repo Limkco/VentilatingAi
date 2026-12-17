@@ -1,0 +1,95 @@
+name: supply-chain
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements-security.lock
+      - run: pip-audit --requirement requirements.lock --progress-spinner off
+      - run: pip-audit --requirement requirements-build.lock --progress-spinner off
+      - run: pip-audit --requirement requirements-security.lock --progress-spinner off
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements-security.lock
+      - run: python -m venv "$RUNNER_TEMP/sbom-venv"
+      - run: $RUNNER_TEMP/sbom-venv/bin/python -m pip install --require-hashes -r requirements-build.lock -r requirements.lock
+      - run: $RUNNER_TEMP/sbom-venv/bin/python -m pip install --no-build-isolation --no-deps .
+      - run: mkdir -p dist
+      - run: cyclonedx-py environment "$RUNNER_TEMP/sbom-venv/bin/python" --pyproject pyproject.toml --output-reproducible --output-file dist/ventilatingai-build-runtime.cdx.json --output-format JSON
+      - run: python -c "import json; d=json.load(open('dist/ventilatingai-build-runtime.cdx.json')); assert d.get('bomFormat') == 'CycloneDX' and d.get('components') and d.get('metadata',{}).get('component',{}).get('name') == 'ventilatingai'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dependency-sbom
+          path: dist/ventilatingai-build-runtime.cdx.json
+          if-no-files-found: error
+
+  release-artifacts:
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the same tag twice with a normalized source epoch
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          PACKAGE_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          test "v${PACKAGE_VERSION}" = "${RELEASE_TAG}"
+          python -m pip install --require-hashes -r requirements-build.lock
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "refs/tags/${RELEASE_TAG}")"
+          export PYTHONHASHSEED=0
+          export TZ=UTC
+          python -m build --no-isolation --sdist --wheel --outdir /tmp/build-one
+          PYTHONPATH=src python -m ventilating_ai.reproducible_sdist /tmp/build-one/*.tar.gz --source-date-epoch "$SOURCE_DATE_EPOCH"
+          python -m build --no-isolation --sdist --wheel --outdir /tmp/build-two
+          PYTHONPATH=src python -m ventilating_ai.reproducible_sdist /tmp/build-two/*.tar.gz --source-date-epoch "$SOURCE_DATE_EPOCH"
+          diff -ru /tmp/build-one /tmp/build-two
+          mkdir -p dist
+          cp /tmp/build-one/* dist/
+      - name: Generate CycloneDX SBOM and checksums
+        run: |
+          python -m pip install --require-hashes -r requirements-security.lock
+          python -m venv /tmp/sbom-venv
+          /tmp/sbom-venv/bin/python -m pip install --require-hashes -r requirements-build.lock -r requirements.lock
+          /tmp/sbom-venv/bin/python -m pip install --no-build-isolation --no-deps .
+          cyclonedx-py environment /tmp/sbom-venv/bin/python --pyproject pyproject.toml --output-reproducible --output-file dist/ventilatingai-build-runtime.cdx.json --output-format JSON
+          python -c "import json; d=json.load(open('dist/ventilatingai-build-runtime.cdx.json')); assert d.get('bomFormat') == 'CycloneDX' and d.get('components') and d.get('metadata',{}).get('component',{}).get('name') == 'ventilatingai'"
+          PYTHONPATH=src python -m ventilating_ai.release_checksums write --directory dist
+          PYTHONPATH=src python -m ventilating_ai.release_checksums verify --directory dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.cdx.json
+            dist/SHA256SUMS

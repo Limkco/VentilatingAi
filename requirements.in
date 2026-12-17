@@ -1,0 +1,2 @@
+# Direct runtime dependencies. Recompile requirements.lock when this file changes.
+cryptography>=50.0.2,<51

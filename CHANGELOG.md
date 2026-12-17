@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1 — preparation (not released)
+
+- Prepare the external audit package, v0.9.1 gates, and bilingual testnet recruitment draft (explicitly unpublished).
+- Add hash-pinned runtime/build/security locks, vulnerability scanning, CycloneDX SBOM generation, reproducible source-archive normalization, build comparison, and SHA-256 release checks.
+- Raise the runtime cryptography floor to 50.0.2 (no known advisories in the preparation-time scan) and update the build backend pin after audit findings in the initial candidate resolutions.
+
+## 0.9.0 — released, 2026-12-16 (testnet preparation)
+
+- Publish volunteer testnet onboarding, seed-coordinator on-call, incident response, cleanup, and 1.0 acceptance-gate documentation.
+- Add opt-in anonymous crash telemetry, English/Chinese CLI prompts, plain-text controls, and conservative low-memory profiles.
+- Keep the release explicitly short of claims for an active 10-operator testnet, production TEE, Byzantine consensus, or independent cross-network validation.
+
 ## 0.6.0 — proposed, 2026-12-16 (not yet released)
 
 - Add self-reported model name, quantization and quality tiers, minimum-tier task admission, sampled runtime-profile comparison, and persistent downgrade on mismatch.
