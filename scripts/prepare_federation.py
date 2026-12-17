@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Prepare the local Compose demo's per-coordinator pinned-key seed files."""
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,10 @@ def fingerprint(service, coordinator_id):
 
 def main():
     RUNTIME.mkdir(parents=True,exist_ok=True)
+    group_key=RUNTIME/"admission-group.key"
+    if not group_key.exists():
+        group_key.write_bytes(secrets.token_bytes(32))
+        group_key.chmod(0o600)
     a=fingerprint("coordinator-a","coord-a")
     b=fingerprint("coordinator-b","coord-b")
     (RUNTIME/"coord-a-peers.txt").write_text(f"# url coordinator-id fingerprint\nhttp://coordinator-b:8788 coord-b {b}\n",encoding="utf-8")

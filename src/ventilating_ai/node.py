@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -15,8 +17,20 @@ from .model_adapter import run_local_model
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 
 
+def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
+    """Request a fresh nonce, invoke the configured local quote adapter and submit proof."""
+    challenge=request_json(home_seed,"POST","/v1/workers/attestation/challenge",{},identity=identity,ca_cert=ca_cert)[1]
+    command=[sys.executable,str(provider)] if provider.suffix==".py" else [str(provider)]
+    completed=subprocess.run(command,input=json.dumps({"worker_id":worker_id,"nonce":challenge["nonce"]}),
+                             capture_output=True,text=True,timeout=30,check=True)
+    proof=json.loads(completed.stdout)
+    return request_json(home_seed,"POST","/v1/workers/attestation",
+                        {"worker_id":worker_id,"proof":proof},identity=identity,ca_cert=ca_cert)[1]
+
+
 def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=None,
-                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None, long_poll_seconds=3.0):
+                ollama_url="http://127.0.0.1:11434", model_timeout=120, ca_cert=None, long_poll_seconds=3.0,
+                allow_simulated_confidential_execution=False):
     identity = ("node", worker_id, signing_key)
     _, response = request_json(base_url, "POST", "/v1/workers/claim", {"worker_id": worker_id,"wait_seconds":long_poll_seconds},
                                identity=identity, ca_cert=ca_cert)
@@ -25,6 +39,14 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
         return False
     task_id = task["task_id"]
     try:
+        privacy_mode=task.get("privacy_mode","worker-visible")
+        if privacy_mode=="confidential":
+            if task.get("attestation_simulated"):
+                if not allow_simulated_confidential_execution:
+                    raise RuntimeError("simulated confidential execution requires explicit worker demo opt-in")
+                print(f"[{worker_id}] WARNING: simulated confidential task; no hardware enclave is protecting plaintext",flush=True)
+            else:
+                raise RuntimeError("no hardware TEE execution provider is integrated; refusing confidential plaintext")
         plaintext = decrypt_worker_envelope(task["envelope"], task_id, worker_id, encryption_key)
         payload = json.loads(plaintext.decode("utf-8"))
         result = run_local_model(payload, ollama_model, ollama_url, model_timeout)
@@ -62,6 +84,8 @@ def main():
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--model-timeout", type=float, default=120)
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
+    parser.add_argument("--attestation-provider",type=Path,help="trusted local executable that reads a nonce JSON from stdin and writes an attestation proof JSON to stdout")
+    parser.add_argument("--allow-simulated-confidential-execution",action="store_true",help="DANGER: explicitly permits unprotected software execution of simulated confidential tasks for demos only")
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
     seed_entries = read_seed_entries(args.seeds_file)
@@ -102,10 +126,20 @@ def main():
         raise SystemExit("No seed coordinator accepted node registration")
     last_heartbeat = 0.0
     identity = ("node", args.worker_id, signing_key)
+    last_attestation=0.0
     seed_cursor = 0
     try:
         while True:
             now = time.monotonic()
+            if args.attestation_provider and now-last_attestation>=60:
+                try:
+                    verify_seed(home_seed)
+                    attested=refresh_attestation(home_seed,args.worker_id,identity,args.attestation_provider,args.ca_cert)
+                    mode="SIMULATED" if attested.get("simulated") else "hardware-claimed"
+                    print(f"[{args.worker_id}] attestation refreshed ({mode}, measurement={attested['measurement']})",flush=True)
+                except (ApiClientError,FederationError,OSError,ValueError,subprocess.SubprocessError,KeyError):
+                    print(f"[{args.worker_id}] attestation refresh failed; confidential task admission may expire",flush=True)
+                last_attestation=now
             if now - last_heartbeat >= 5:
                 try:
                     request_json(home_seed, "POST", "/v1/workers/heartbeat", {"worker_id": args.worker_id},
@@ -129,7 +163,7 @@ def main():
                     verify_seed(seed)
                     worked = process_one(seed, args.worker_id, encryption_key, signing_key,
                                          args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert,
-                                         args.long_poll_seconds)
+                                         args.long_poll_seconds,args.allow_simulated_confidential_execution)
                 except (ApiClientError,FederationError):
                     continue
                 except Exception as exc:

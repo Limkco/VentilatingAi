@@ -28,7 +28,7 @@
 
 - 输入密文/Worker envelope 在完成、拒绝或超时后按应用数据库逻辑清理，结果密文在客户端 ACK 后删除；终端清理不等于物理擦除。SQLite WAL、文件系统快照、备份和 SSD 写放大可能保留历史数据。
 - 未完成任务、联邦 outbox 与副本需要短期保存密文/元数据以便交付和恢复；任务 ID、owner、时间、worker、状态、结果摘要等元数据并非端到端隐藏。Coordinator 无需拿到任务明文，但目标 Worker 在 `worker-visible` 执行时会得到明文。
-- 当前没有 TEE、执行沙箱、MPC/HE、密钥轮换/撤销、密文备份策略、数据保留配置或物理擦除保证。`tee` / `confidential` 会被拒绝，不应宣称支持。
+- 当前没有真实 TEE 执行器、执行沙箱、MPC/HE、密钥轮换/撤销、密文备份策略、数据保留配置或物理擦除保证。`confidential` 只通过证明准入筛选，Worker 对真实硬件模式在解密前拒绝；不得宣称已提供 P2 计算隐私。`tee` route 仍拒绝。
 
 ### 限额与任务处理
 
@@ -36,11 +36,25 @@
 - 容量检查与长轮询/Worker 心跳依赖本地 SQLite 串行写事务及单协调器状态；不是跨节点全局速率限制。网络分区和 peer 同步延迟下，多协调器视图可能短暂不一致。
 - 任务提交会在本地扣 escrow 并记录任务事件；Worker 完成才释放奖励，超时退款。任务和奖励不是可提现资产，不构成跨协调器原子支付或最终性保证。
 
+### 多数组独立性与反串谋
+
+- Coordinator 使用系统随机数打散同负载候选，并在三方选择中要求唯一 `device_fingerprint` 与唯一 IP 组；客户端也在提交前分组，单次请求的 Worker/设备不跨片重复。重复设备或 IP 会使默认三方多数任务拒绝，而不是降级。
+- 本地 IP 分组使用 Coordinator 内部地址值；联邦 snapshot 仅传 HMAC 标签。跨 Coordinator 的 IP 匹配要求所有 peer 配置相同、通过独立渠道共享的 `--admission-group-key-file`。未配置共同密钥时，本地会防同 IP，但不同 Coordinator 的 IP 标签不可比较；这是已知联邦边界。共享密钥泄露会暴露网络群组关联能力。
+- Device fingerprint 是软件设备公钥的摘要，并非硬件证明；运营者可在不同物理设备复制密钥，也可由串谋运营方隐瞒标签。`--allow-shared-ip-demo` 只可在启用开发 faucet 的 loopback Coordinator 上使用，会绕过 IP 组检测。
+
 ### 错误处理与运行
 
 - HTTP handler 对 JSON 类型、大小和 API 错误做基本处理；Worker 与客户端对常见身份、容量和连接问题给出友好提示。日志应避免输入/输出内容；单次 Worker 异常现在不会结束常驻进程。
 - 仍缺少结构化安全审计日志、指标/告警、速率限制边界设备、任务取消、请求超时/熔断策略、密钥轮换、磁盘加密和标准化运维手册。服务目前依赖单实例 SQLite，不适合多进程共享不可靠网络盘。
 - Docker Compose 与跨机器 HTTPS 部署未在本次环境实际运行（Docker 不可用）；相关部署结果不能视为已验证。
+
+## 客户端盲化、多数结果与 TEE 证明边界
+
+- 客户端会按字符上限切片，将每片创建为独立任务。发任务前预留不重叠的 Worker 三元组，因此本客户端的单个 Worker 在同一次请求中最多收到一个片段；在线 Worker 少于 `3 × 片段数` 时不会提交任何片段。 Coordinator 当前高可信默认模式还要求每个任务至少有 3 个候选 Worker。容量变化仍可能令后续片段任务失败。
+- `--redact-sensitive` 在本地识别常见邮箱、电话、格式化身份证号、Luhn-valid 银行卡号、部分中文/美国地址及 token/JWT/私钥格式，映射仅在客户端保存并用于本地还原。10 条固定测试样例中 8 条命中、2 条已知漏检，fixture miss rate=20%；这不是现实总体漏检率。姓名、模糊地址、账号格式、混淆写法、任意业务秘密仍可能漏检，发送前需检查。若同一请求不同片段由不同 Worker 处理，恢复后的结果只在客户端出现。
+- 多片结果在客户端进程内按序去重拼接；可选本机 Ollama 合成，adapter 只准 loopback HTTP，失败退回规则拼接。各片输入/输出不会为合成再上传到 Coordinator/Worker。规则模式不做新推断；本地 LLM 合成仍可能产生错误摘要。
+- 三 Worker 对每个片段分别执行；同一 `result_digest` 得到至少 2/3 时采纳多数结果。多数参与者按人数各获 1 点，少数派不获点、信誉下调，差额退还；无多数全额退款。此机制只是摘要一致性，不是答案正确性证明，串谋或共因错误可形成错误多数。
+- `src/ventilating_ai/attestation.py` 对配置的 X.509 根、证书链签名/有效期、叶证书签名、挑战 nonce、时间新鲜度和 measurement allowlist 进行真实密码学校验；Worker 可向 Coordinator 请求 nonce 并提交证明。`confidential` 任务要求三名 Coordinator 本地、证明有效且未过期的 Worker，并在领取时再次校验；错误证明/default simulated 会失败关闭。跨 Coordinator confidential 证明转交暂未实现。**验证器仍没有真实 TEE 厂商 quote 格式、硬件根证书、CRL/OCSP 撤销检查或厂商撤销列表。更重要的是，Worker 没有 enclave 执行 provider：真实 `confidential` 被 Worker 在解密前拒绝；只有 loopback+dev faucet+模拟证明开关且 Worker 显式 demo opt-in 时，才会在普通软件进程中演示继续执行，并清楚警告无硬件保护。**因此这不是可用于敏感输入的 P2。
 
 ## 生产风险提示
 

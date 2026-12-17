@@ -15,6 +15,8 @@ services:
       - http://coordinator-a:8787
       - --peers-file
       - /app/deploy/runtime/coord-a-peers.txt
+      - --admission-group-key-file
+      - /app/deploy/runtime/admission-group.key
       - --db
       - /data/coordinator.sqlite3
       - --data-dir
@@ -47,6 +49,8 @@ services:
       - http://coordinator-b:8788
       - --peers-file
       - /app/deploy/runtime/coord-b-peers.txt
+      - --admission-group-key-file
+      - /app/deploy/runtime/admission-group.key
       - --db
       - /data/coordinator.sqlite3
       - --data-dir
@@ -109,6 +113,29 @@ services:
       - coordinator-b
     restart: unless-stopped
 
+  node-c:
+    build: .
+    command:
+      - python
+      - -m
+      - ventilating_ai.node
+      - --worker-id
+      - worker-c
+      - --seeds-file
+      - /app/deploy/runtime/seeds-a.txt
+      - --data-dir
+      - /data/nodes
+      - --poll-interval
+      - "0.5"
+    volumes:
+      - node-c-data:/data
+      - ./deploy/runtime:/app/deploy/runtime:ro
+    networks: [vai-mesh]
+    depends_on:
+      - coordinator-a
+      - coordinator-b
+    restart: unless-stopped
+
 networks:
   vai-mesh:
     driver: bridge
@@ -118,3 +145,4 @@ volumes:
   coordinator-b-data:
   node-a-data:
   node-b-data:
+  node-c-data:

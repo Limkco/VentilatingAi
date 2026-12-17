@@ -16,7 +16,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 python -m ventilating_ai.coordinator --host 127.0.0.1 --port "$PORT" \
   --db "$DEMO_DIR/coordinator.sqlite3" --data-dir "$DEMO_DIR/coordinator" \
-  --allow-dev-faucet --audit-probability 1.0 >"$DEMO_DIR/logs/coordinator.log" 2>&1 &
+  --allow-dev-faucet --allow-shared-ip-demo --audit-probability 1.0 >"$DEMO_DIR/logs/coordinator.log" 2>&1 &
 PIDS+=("$!")
 for _ in $(seq 1 80); do
   if python - "$BASE_URL" <<'PY' >/dev/null 2>&1
@@ -62,7 +62,7 @@ wait "${PIDS[0]}" 2>/dev/null || true
 PIDS[0]=""
 python -m ventilating_ai.coordinator --host 127.0.0.1 --port "$PORT" \
   --db "$DEMO_DIR/coordinator.sqlite3" --data-dir "$DEMO_DIR/coordinator" \
-  --allow-dev-faucet --audit-probability 1.0 >>"$DEMO_DIR/logs/coordinator.log" 2>&1 &
+  --allow-dev-faucet --allow-shared-ip-demo --audit-probability 1.0 >>"$DEMO_DIR/logs/coordinator.log" 2>&1 &
 PIDS+=("$!")
 for _ in $(seq 1 80); do
   if python - "$BASE_URL" <<'PY' >/dev/null 2>&1

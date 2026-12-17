@@ -34,11 +34,11 @@ PY
 for _ in $(seq 1 80); do
   workers=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" workers 2>/dev/null || true)
   count=$(printf '%s' "$workers" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("workers",[])))' 2>/dev/null || echo 0)
-  if [[ "$count" -ge 2 ]]; then break; fi
+  if [[ "$count" -ge 3 ]]; then break; fi
   sleep 0.5
 done
 printf '%s\n' "$workers"
-if [[ "${count:-0}" -lt 2 ]]; then
+if [[ "${count:-0}" -lt 3 ]]; then
   echo "Federated worker discovery did not converge. Inspect: docker compose logs coordinator-a coordinator-b node-a node-b" >&2
   exit 1
 fi
@@ -49,16 +49,17 @@ python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" a
 read_balance() {
   python3 -m ventilating_ai.client --coordinator "$1" --seeds-file "$SEEDS" balance --owner "$OWNER" | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])'
 }
-owner_balance=0; worker_a_balance=0; worker_b_balance=0
+owner_balance=0; worker_a_balance=0; worker_b_balance=0; worker_c_balance=0
 for _ in $(seq 1 30); do
   owner_balance=$(read_balance "$BASE_A" 2>/dev/null || echo 0)
   worker_a_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" worker-balance --owner "$OWNER" --worker-id worker-a 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])' 2>/dev/null || echo 0)
   worker_b_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_B" --seeds-file "$SEEDS" worker-balance --owner "$OWNER" --worker-id worker-b 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])' 2>/dev/null || echo 0)
-  [[ "$owner_balance" == 8 && "$worker_a_balance" == 1 && "$worker_b_balance" == 1 ]] && break
+  worker_c_balance=$(python3 -m ventilating_ai.client --coordinator "$BASE_A" --seeds-file "$SEEDS" worker-balance --owner "$OWNER" --worker-id worker-c 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])' 2>/dev/null || echo 0)
+  [[ "$owner_balance" == 7 && "$((worker_a_balance+worker_b_balance+worker_c_balance))" == 3 ]] && break
   sleep 1
 done
-echo "Balances: owner(A)=$owner_balance, worker-a(A)=$worker_a_balance, worker-b(B)=$worker_b_balance"
-[[ "$owner_balance" == 8 && "$worker_a_balance" == 1 && "$worker_b_balance" == 1 ]] || {
+echo "Balances: owner(A)=$owner_balance, workers(A/B/A)=$worker_a_balance/$worker_b_balance/$worker_c_balance"
+[[ "$owner_balance" == 7 && "$((worker_a_balance+worker_b_balance+worker_c_balance))" == 3 ]] || {
   echo "Cross-coordinator point settlement mismatch" >&2
   exit 1
 }

@@ -17,6 +17,8 @@ from .crypto import (
 )
 from .http_client import ApiClientError, request_json
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
+from .privacy import chunk_text, partition_worker_groups, redact_sensitive, restore_sensitive
+from .chunk_merge import merge_chunk_results
 
 
 def coordinator_entries(args):
@@ -86,8 +88,8 @@ def friendly_api_error(exc):
         return "当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
     if "HTTP 401" in text or "fingerprint" in text.lower():
         return "身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
-    if "HTTP 409" in text and ("capacity" in text.lower() or "eligible" in text.lower()):
-        return "当前没有可接单节点：节点可能离线或已达并发/每小时额度，请稍后重试。"
+    if "HTTP 409" in text and any(marker in text.lower() for marker in ("capacity","eligible","attestation","distinct devices","network addresses")):
+        return "当前没有满足隐私与独立性要求的节点：检查在线数量、attestation 证明、不同设备/IP 组和容量后重试。"
     if "HTTP 409" in text:
         return "请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
     if "urlopen" in text.lower() or "connection" in text.lower() or "timed out" in text.lower():
@@ -99,23 +101,19 @@ def get_status(args, task_id, owner, identity):
     return request_any(args, "GET", f"/v1/tasks/{quote(task_id)}?owner={quote(owner)}", None, identity)
 
 
-def command_ask(args, encryption_key, signing_key, identity):
-    base_url = None
-    workers = []
-    for entry in coordinator_entries(args):
-        try:
-            candidate_url=verify_seed(args,entry)
-            workers = request_json(candidate_url, "GET", "/v1/workers", identity=identity, ca_cert=args.ca_cert)[1]["workers"]
-            base_url = candidate_url
-            break
-        except (ApiClientError,FederationError):
-            continue
-    if base_url is None:
-        raise SystemExit("No coordinator seed is reachable")
-    if not workers:
-        raise SystemExit("No online workers are registered. Start worker processes first.")
+def _restore_result(value, mapping):
+    if isinstance(value, str):
+        return restore_sensitive(value, mapping)
+    if isinstance(value, list):
+        return [_restore_result(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: _restore_result(item, mapping) for key, item in value.items()}
+    return value
+
+
+def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_number, chunk_count, base_url, workers):
     task_id = str(uuid.uuid4())
-    plaintext = canonical_json({"prompt": args.prompt})
+    plaintext = canonical_json({"prompt": prompt, "chunk_index": chunk_number, "chunk_count": chunk_count})
     envelopes = {}
     worker_keys = {}
     for worker in workers:
@@ -135,7 +133,7 @@ def command_ask(args, encryption_key, signing_key, identity):
     task["signature"] = b64(signing_key.sign(canonical_json(task)))
     _, accepted = request_json(base_url, "POST", "/v1/tasks", task,
                                identity=identity, ca_cert=args.ca_cert)
-    print(f"Task: {task_id}")
+    print(f"Task {chunk_number}/{chunk_count}: {task_id}")
     print(f"Assigned: {', '.join(accepted['assigned_workers'])}; audit={accepted['audit_required']}; escrow={accepted['fee']} point(s)")
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
@@ -160,29 +158,74 @@ def command_ask(args, encryption_key, signing_key, identity):
             result = json.loads(result_bytes.decode("utf-8"))
             request_json(status_url, "POST", f"/v1/tasks/{quote(task_id)}/ack", {"owner_id": args.owner},
                          identity=identity, ca_cert=args.ca_cert)
-            print("Result:")
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            print("Signature: verified; result decrypted locally")
-            try:
-                _, balance = request_any(args,"GET",f"/v1/accounts/{quote(args.owner)}/balance",None,identity)
-                print(f"Balance: {balance['balance']} point(s)")
-                reps={}
-                for entry in coordinator_entries(args):
-                    try:
-                        url=verify_seed(args,entry)
-                        listed=request_json(url,"GET","/v1/workers",identity=identity,ca_cert=args.ca_cert)[1]["workers"]
-                        reps.update({w["worker_id"]:w["reputation"] for w in listed})
-                    except (ApiClientError,FederationError):
-                        continue
-                assigned=accepted.get("assigned_workers",[])
-                print("Reputation: " + ", ".join(f"{wid}={reps.get(wid,'pending sync')}" for wid in assigned))
-            except (ApiClientError,FederationError):
-                print("Balance/reputation temporarily unavailable; run `balance` or `workers` to retry.")
-            return
+            return result, accepted
         if status["status"] in ("rejected", "failed", "expired"):
             raise SystemExit(f"Task {status['status']}: {status.get('error') or 'no result accepted'}")
         time.sleep(args.poll_interval)
     raise SystemExit(f"Timed out waiting for task {task_id}; inspect it with the status command")
+
+
+def command_ask(args, encryption_key, signing_key, identity):
+    original = args.prompt
+    masked, mapping = redact_sensitive(original) if args.redact_sensitive else (original, {})
+    if args.chunk_size < 1:
+        raise SystemExit("--chunk-size must be a positive integer")
+    chunks = chunk_text(masked, args.chunk_size)
+    if len(chunks) > 1:
+        print(f"Client-side chunking: {len(chunks)} pieces; each piece is assigned to a disjoint worker group.")
+    base_url = None
+    worker_directory = []
+    for entry in coordinator_entries(args):
+        try:
+            candidate_url=verify_seed(args,entry)
+            worker_directory = request_json(candidate_url,"GET","/v1/workers",identity=identity,ca_cert=args.ca_cert)[1]["workers"]
+            base_url=candidate_url
+            break
+        except (ApiClientError,FederationError):
+            continue
+    if base_url is None:
+        raise SystemExit("No coordinator seed is reachable")
+    try:
+        # Reserve disjoint worker groups before transmitting any chunk. A Worker is never
+        # given two fragments from the same request, even when an operator has few nodes.
+        worker_groups=partition_worker_groups(worker_directory,len(chunks),replicas=3)
+    except ValueError as exc:
+        raise SystemExit(f"Privacy-preserving chunk dispatch failed: {exc}; no task data was sent") from exc
+    if mapping:
+        print(f"Client-side redaction: {len(mapping)} distinct value(s) masked; review that patterns caught the sensitive fields you intended.")
+    results = []
+    assigned = set()
+    for index, chunk in enumerate(chunks, 1):
+        result, accepted = _submit_and_wait(args, encryption_key, signing_key, identity,
+                                            chunk, index, len(chunks), base_url, worker_groups[index-1])
+        results.append(_restore_result(result, mapping))
+        assigned.update(accepted.get("assigned_workers", []))
+    if len(results)==1:
+        final_result=results[0]
+    else:
+        merged=merge_chunk_results(results,local_model=args.merge_local_model,
+                                   local_model_url=args.merge_ollama_url,timeout=args.merge_timeout)
+        final_result={"merged":merged,"chunks":results,"chunk_count":len(results)}
+        print(f"Chunk merge: {merged['merge_method']} (runs on this client only).")
+        if merged.get("merge_fallback"):
+            print("Local merge model unavailable; used deterministic ordered rules.")
+    print("Result:")
+    print(json.dumps(final_result, ensure_ascii=False, indent=2))
+    print("Signature: verified; each chunk result decrypted locally")
+    try:
+        _, balance = request_any(args,"GET",f"/v1/accounts/{quote(args.owner)}/balance",None,identity)
+        print(f"Balance: {balance['balance']} point(s)")
+        reps={}
+        for entry in coordinator_entries(args):
+            try:
+                url=verify_seed(args,entry)
+                listed=request_json(url,"GET","/v1/workers",identity=identity,ca_cert=args.ca_cert)[1]["workers"]
+                reps.update({w["worker_id"]:w["reputation"] for w in listed})
+            except (ApiClientError,FederationError):
+                continue
+        print("Reputation: " + ", ".join(f"{wid}={reps.get(wid,'pending sync')}" for wid in sorted(assigned)))
+    except (ApiClientError,FederationError):
+        print("Balance/reputation temporarily unavailable; run `balance` or `workers` to retry.")
 
 
 def main():
@@ -212,8 +255,13 @@ def main():
     ask.add_argument("--owner", default="alice")
     ask.add_argument("--prompt", required=True)
     ask.add_argument("--privacy-mode", choices=("worker-visible", "tee", "confidential"), required=True,
-                     help="must be explicit; tee/confidential fail closed until P2 is implemented")
+                     help="must be explicit; tee is rejected, confidential requires fresh trusted attestation and currently fails before Worker decryption without a TEE runtime")
     ask.add_argument("--timeout", type=float, default=600)
+    ask.add_argument("--chunk-size", type=int, default=4000, help="split long prompts into client-side pieces of at most this many characters")
+    ask.add_argument("--redact-sensitive", action="store_true", help="mask common email/phone/ID/card/address/secret patterns locally; heuristics can miss sensitive data")
+    ask.add_argument("--merge-local-model",help="optional local Ollama model for chunk synthesis; requests are restricted to loopback")
+    ask.add_argument("--merge-ollama-url",default="http://127.0.0.1:11434",help="loopback Ollama URL for local-only chunk synthesis")
+    ask.add_argument("--merge-timeout",type=float,default=120)
     ask.add_argument("--poll-interval", type=float, default=0.4)
 
     status = sub.add_parser("status", help="show task status")
