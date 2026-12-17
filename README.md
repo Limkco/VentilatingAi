@@ -143,4 +143,6 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
 
+v0.6.0（开发中）新增自报模型质量档位、签名模板插件、签名节点更新及本地隐私审计日志；运维边界与升级步骤见 [`docs/upgrade-0.6.0.md`](docs/upgrade-0.6.0.md)。模型与量化信息并非硬件证明，插件只支持声明式模板，不执行第三方代码。
+
 用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，公网种子协调器部署见 [`docs/coordinator-deployment.md`](docs/coordinator-deployment.md)，点数流转与模拟见 [`docs/point-economy.md`](docs/point-economy.md)，安全审查见 [`docs/security-review.md`](docs/security-review.md)。英语说明见 [`README.en.md`](README.en.md)。贡献及私密漏洞披露见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`SECURITY.md`](SECURITY.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。

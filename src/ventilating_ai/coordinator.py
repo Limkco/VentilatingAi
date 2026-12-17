@@ -27,6 +27,7 @@ from .crypto import (
 from .federation import (FederationError, load_or_create_federation_key, post_json,
                          public_key_fingerprint, read_seed_entries, verify_federation_request)
 from .attestation import AttestationError, verify_attestation, load_pem_certificates
+from .quality import QUALITY_RANK, meets_minimum, validate_profile
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -34,12 +35,17 @@ CREATE TABLE IF NOT EXISTS workers (
  worker_id TEXT PRIMARY KEY, encryption_public_key TEXT NOT NULL,
  signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL, reputation REAL NOT NULL DEFAULT 0.0,
  registration_ip TEXT NOT NULL DEFAULT '', device_fingerprint TEXT NOT NULL DEFAULT '',
- attested_until REAL, attestation_measurement TEXT, attestation_simulated INTEGER NOT NULL DEFAULT 0
+ attested_until REAL, attestation_measurement TEXT, attestation_simulated INTEGER NOT NULL DEFAULT 0,
+ model_name TEXT NOT NULL DEFAULT 'placeholder-v1', model_quantization TEXT NOT NULL DEFAULT 'unknown',
+ model_quality_tier TEXT NOT NULL DEFAULT 'basic', model_profile_updated_at REAL,
+ model_quality_downgraded INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS remote_workers (
  worker_id TEXT PRIMARY KEY, home_coord_id TEXT NOT NULL, home_coord_url TEXT NOT NULL,
  encryption_public_key TEXT NOT NULL, signing_public_key TEXT NOT NULL, last_seen REAL NOT NULL,
- reputation REAL NOT NULL DEFAULT 0.0, device_fingerprint TEXT NOT NULL DEFAULT '', network_group TEXT NOT NULL DEFAULT ''
+ reputation REAL NOT NULL DEFAULT 0.0, device_fingerprint TEXT NOT NULL DEFAULT '', network_group TEXT NOT NULL DEFAULT '',
+ model_name TEXT NOT NULL DEFAULT 'placeholder-v1', model_quantization TEXT NOT NULL DEFAULT 'unknown',
+ model_quality_tier TEXT NOT NULL DEFAULT 'basic'
 );
 CREATE TABLE IF NOT EXISTS peer_summaries (
  peer_id TEXT PRIMARY KEY, ledger_seq INTEGER NOT NULL, ledger_hash TEXT NOT NULL, seen_at REAL NOT NULL
@@ -84,7 +90,7 @@ CREATE TABLE IF NOT EXISTS tasks (
  task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, client_public_key TEXT NOT NULL,
  client_signing_public_key TEXT NOT NULL, client_device_group TEXT NOT NULL DEFAULT '',
  client_network_group TEXT NOT NULL DEFAULT '', privacy_mode TEXT NOT NULL DEFAULT 'worker-visible',
- status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
+ min_model_quality TEXT NOT NULL DEFAULT 'basic', status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
  created_at REAL NOT NULL, deadline REAL NOT NULL, result_json TEXT, error TEXT,
  declaration_json TEXT
 );
@@ -93,6 +99,8 @@ CREATE TABLE IF NOT EXISTS task_workers (
  worker_coord_url TEXT NOT NULL DEFAULT '', envelope_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_until REAL,
  attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, result_digest TEXT, reassign_checked_at REAL,
  reputation_eligible INTEGER NOT NULL DEFAULT 0,
+ assigned_model_name TEXT NOT NULL DEFAULT 'placeholder-v1', assigned_quantization TEXT NOT NULL DEFAULT 'unknown',
+ assigned_quality_tier TEXT NOT NULL DEFAULT 'basic',
  PRIMARY KEY(task_id,worker_id), FOREIGN KEY(task_id) REFERENCES tasks(task_id)
 );
 CREATE TABLE IF NOT EXISTS ledger (
@@ -115,6 +123,13 @@ CREATE TABLE IF NOT EXISTS attestation_challenges (
 );
 CREATE TABLE IF NOT EXISTS reputation_changes (
  worker_id TEXT NOT NULL, task_id TEXT NOT NULL, delta REAL NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_quality_audits (
+ task_id TEXT NOT NULL, worker_id TEXT NOT NULL, claimed_model_name TEXT NOT NULL,
+ claimed_quantization TEXT NOT NULL, claimed_quality_tier TEXT NOT NULL,
+ observed_model_name TEXT NOT NULL, observed_quantization TEXT NOT NULL,
+ observed_quality_tier TEXT NOT NULL, mismatch INTEGER NOT NULL, audited_at REAL NOT NULL,
+ PRIMARY KEY(task_id,worker_id)
 );
 """
 
@@ -166,6 +181,7 @@ class Coordinator:
         if self.admission_group_key is not None and len(self.admission_group_key)<32:
             raise ValueError("admission group key must contain at least 32 bytes")
         self.allow_shared_ip_demo = bool(allow_shared_ip_demo)
+        self.model_quality_audit_probability=0.2
         self.federation_key = load_or_create_federation_key(data_dir)
         self.federation_fingerprint = public_key_fingerprint(public_pem(self.federation_key.public_key()))
         self.local_group_key=self.federation_key.private_bytes(serialization.Encoding.Raw,PrivateFormat.Raw,NoEncryption())
@@ -188,7 +204,8 @@ class Coordinator:
         for name, declaration in (("privacy_mode", "TEXT NOT NULL DEFAULT 'worker-visible'"),
                                   ("deadline", "REAL NOT NULL DEFAULT 0"),
                                   ("client_device_group", "TEXT NOT NULL DEFAULT ''"),
-                                  ("client_network_group", "TEXT NOT NULL DEFAULT ''")):
+                                  ("client_network_group", "TEXT NOT NULL DEFAULT ''"),
+                                  ("min_model_quality", "TEXT NOT NULL DEFAULT 'basic'")):
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {declaration}")
         db.execute("UPDATE tasks SET deadline=created_at+300 WHERE deadline=0")
@@ -201,6 +218,12 @@ class Coordinator:
             db.execute("ALTER TABLE task_workers ADD COLUMN reassign_checked_at REAL")
         if "reputation_eligible" not in task_worker_columns:
             db.execute("ALTER TABLE task_workers ADD COLUMN reputation_eligible INTEGER NOT NULL DEFAULT 0")
+        for name in ("assigned_model_name TEXT NOT NULL DEFAULT 'placeholder-v1'",
+                     "assigned_quantization TEXT NOT NULL DEFAULT 'unknown'",
+                     "assigned_quality_tier TEXT NOT NULL DEFAULT 'basic'"):
+            column=name.split()[0]
+            if column not in task_worker_columns:
+                db.execute(f"ALTER TABLE task_workers ADD COLUMN {name}")
         replica_columns={r[1] for r in db.execute("PRAGMA table_info(task_replicas)")}
         if "declaration_json" not in replica_columns:
             db.execute("ALTER TABLE task_replicas ADD COLUMN declaration_json TEXT NOT NULL DEFAULT '{}'")
@@ -211,12 +234,20 @@ class Coordinator:
         for name,declaration in (("registration_ip","TEXT NOT NULL DEFAULT ''"),
                                  ("device_fingerprint","TEXT NOT NULL DEFAULT ''"),
                                  ("attested_until","REAL"),("attestation_measurement","TEXT"),
-                                 ("attestation_simulated","INTEGER NOT NULL DEFAULT 0")):
+                                 ("attestation_simulated","INTEGER NOT NULL DEFAULT 0"),
+                                 ("model_name","TEXT NOT NULL DEFAULT 'placeholder-v1'"),
+                                 ("model_quantization","TEXT NOT NULL DEFAULT 'unknown'"),
+                                 ("model_quality_tier","TEXT NOT NULL DEFAULT 'basic'"),
+                                 ("model_profile_updated_at","REAL"),
+                                 ("model_quality_downgraded","INTEGER NOT NULL DEFAULT 0")):
             if name not in worker_columns: db.execute(f"ALTER TABLE workers ADD COLUMN {name} {declaration}")
         db.execute("UPDATE workers SET device_fingerprint=COALESCE((SELECT device_fingerprint FROM identity_bindings WHERE role='worker' AND identity_id=workers.worker_id),'') WHERE device_fingerprint=''")
         remote_columns={r[1] for r in db.execute("PRAGMA table_info(remote_workers)")}
         for name,declaration in (("device_fingerprint","TEXT NOT NULL DEFAULT ''"),
-                                 ("network_group","TEXT NOT NULL DEFAULT ''")):
+                                 ("network_group","TEXT NOT NULL DEFAULT ''"),
+                                 ("model_name","TEXT NOT NULL DEFAULT 'placeholder-v1'"),
+                                 ("model_quantization","TEXT NOT NULL DEFAULT 'unknown'"),
+                                 ("model_quality_tier","TEXT NOT NULL DEFAULT 'basic'")):
             if name not in remote_columns: db.execute(f"ALTER TABLE remote_workers ADD COLUMN {name} {declaration}")
         # Legacy identities that never completed work must not inherit the old default reputation.
         for row in db.execute("SELECT worker_id FROM workers").fetchall():
@@ -251,7 +282,7 @@ class Coordinator:
 
     def local_snapshot(self, db):
         workers=[]
-        for row in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?", (time.time()-30,)):
+        for row in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated,model_name,model_quantization,model_quality_tier FROM workers WHERE last_seen>?", (time.time()-30,)):
             item=dict(row)
             item["network_group"]=self.network_group(item.pop("registration_ip", ""),shared=True)
             workers.append(item)
@@ -303,10 +334,14 @@ class Coordinator:
             reputation = float(item.get("reputation", 0.0))
             device_fingerprint=item.get("device_fingerprint", "")
             network_group=item.get("network_group", "")
+            try:
+                model_profile=validate_profile(item.get("model_name","placeholder-v1"),item.get("model_quantization","unknown"),item.get("model_quality_tier","basic"))
+            except ValueError as exc:
+                raise ApiError(400,"invalid Worker model quality profile") from exc
             if not isinstance(device_fingerprint,str) or len(device_fingerprint)>256 or not isinstance(network_group,str) or len(network_group)>256:
                 raise ApiError(400,"invalid anti-collusion group labels in peer snapshot")
-            db.execute("INSERT INTO remote_workers(worker_id,home_coord_id,home_coord_url,encryption_public_key,signing_public_key,last_seen,reputation,device_fingerprint,network_group) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET home_coord_id=excluded.home_coord_id,home_coord_url=excluded.home_coord_url,encryption_public_key=excluded.encryption_public_key,signing_public_key=excluded.signing_public_key,last_seen=excluded.last_seen,reputation=excluded.reputation,device_fingerprint=excluded.device_fingerprint,network_group=excluded.network_group",
-                       (worker_id, coordinator_id, coordinator_url.rstrip("/"), enc, signing, time.time(), reputation, device_fingerprint, network_group))
+            db.execute("INSERT INTO remote_workers(worker_id,home_coord_id,home_coord_url,encryption_public_key,signing_public_key,last_seen,reputation,device_fingerprint,network_group,model_name,model_quantization,model_quality_tier) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET home_coord_id=excluded.home_coord_id,home_coord_url=excluded.home_coord_url,encryption_public_key=excluded.encryption_public_key,signing_public_key=excluded.signing_public_key,last_seen=excluded.last_seen,reputation=excluded.reputation,device_fingerprint=excluded.device_fingerprint,network_group=excluded.network_group,model_name=excluded.model_name,model_quantization=excluded.model_quantization,model_quality_tier=excluded.model_quality_tier",
+                       (worker_id, coordinator_id, coordinator_url.rstrip("/"), enc, signing, time.time(), reputation, device_fingerprint, network_group,model_profile["model_name"],model_profile["quantization"],model_profile["quality_tier"]))
         ledger_seq = body.get("ledger_seq", 0); ledger_hash = body.get("ledger_hash", "0" * 64)
         if not isinstance(ledger_seq, int) or not isinstance(ledger_hash, str):
             raise ApiError(400, "invalid peer ledger summary")
@@ -318,7 +353,10 @@ class Coordinator:
     def _verify_federated_declaration(self, declaration):
         owner = self._id(declaration.get("owner_id"), "owner_id")
         signing = declaration.get("client_signing_public_key", "")
-        fields = {k: declaration[k] for k in ("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")}
+        signed_keys=("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")
+        if "min_model_quality" in declaration:
+            signed_keys=signed_keys+("min_model_quality",)
+        fields = {k: declaration[k] for k in signed_keys}
         try:
             load_ed25519_public(signing).verify(unb64(declaration.get("signature", "")), canonical_json(fields))
         except Exception as exc:
@@ -475,10 +513,26 @@ class Coordinator:
         if not worker:
             raise ApiError(401,"Worker signing key is not known to the takeover Coordinator")
         fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
+        profile_keys=("model_name","quantization","quality_tier")
+        if any(key in body for key in profile_keys):
+            if not all(key in body for key in profile_keys): raise ApiError(400,"incomplete runtime model profile")
+            try: observed=validate_profile(body["model_name"],body["quantization"],body["quality_tier"])
+            except ValueError as exc: raise ApiError(400,"invalid runtime model profile") from exc
+            fields.update({"model_name":observed["model_name"],"quantization":observed["quantization"],"quality_tier":observed["quality_tier"]})
+        else:
+            observed=None
         try:
             load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
         except Exception as exc:
             raise ApiError(401,"invalid takeover result signature") from exc
+        if observed and random.random()<self.model_quality_audit_probability and assignment.get("assigned_quality_tier"):
+            mismatch=(observed["model_name"]!=assignment.get("assigned_model_name") or
+                      observed["quantization"]!=assignment.get("assigned_quantization") or
+                      observed["quality_tier"]!=assignment.get("assigned_quality_tier"))
+            if mismatch:
+                db.execute("UPDATE workers SET model_quality_tier='basic',model_quality_downgraded=1,model_profile_updated_at=? WHERE worker_id=?",(time.time(),worker_id))
+                db.execute("UPDATE remote_workers SET model_quality_tier='basic' WHERE worker_id=?",(worker_id,))
+                self.add_event(db,"worker_model_quality_downgraded",{"task_id":task_id,"worker_id":worker_id,"takeover_audit":True})
         assignment.update({"state":"submitted","result_digest":result_digest,
                            "result_json":json.dumps({**fields,"signature":signature},separators=(",",":")),
                            "lease_until":None,"envelope_json":"{}"})
@@ -547,10 +601,15 @@ class Coordinator:
         existing_client=db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?",(owner,)).fetchone()
         if existing_client and (existing_client["encryption_public_key"]!=declaration["client_public_key"] or existing_client["signing_public_key"]!=signing):
             raise ApiError(409,"client identity key collision in federation")
+        minimum=declaration.get("min_model_quality","basic")
+        if minimum not in QUALITY_RANK:
+            raise ApiError(400,"invalid minimum model quality")
         seen_worker_ids=set(); seen_devices=set(); seen_networks=set(); hosted_workers=[]
         for item in assignments:
             worker_id=self._id(item.get("worker_id"),"worker_id")
-            hosted=db.execute("SELECT reputation,device_fingerprint,registration_ip FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+            hosted=db.execute("SELECT reputation,device_fingerprint,registration_ip,model_name,model_quantization,model_quality_tier FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+            if hosted and not meets_minimum(hosted["model_quality_tier"],minimum):
+                raise ApiError(409,"assigned Worker does not meet the requested model quality")
             if not hosted:
                 raise ApiError(404,"dispatch names a worker not hosted by this coordinator")
             device=hosted["device_fingerprint"] or worker_id
@@ -613,6 +672,19 @@ class Coordinator:
         self.add_event(db,"federated_reputation_update",{"task_id":task_id,"worker_id":worker_id,"delta":delta,"origin":peer_id})
         return 200,{"ok":True,"reputation_updated":True}
 
+    def accept_federated_quality_downgrade(self,db,body,peer_id):
+        task_id=self._id(body.get("task_id"),"task_id")
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        if body.get("quality_tier")!="basic":
+            raise ApiError(400,"only a downgrade to basic is accepted through this route")
+        assignment=db.execute("SELECT state FROM foreign_tasks WHERE task_id=? AND worker_id=? AND origin_coord_id=?",
+                              (task_id,worker_id,peer_id)).fetchone()
+        if not assignment or assignment["state"] not in ("submitted","complete"):
+            raise ApiError(403,"quality downgrade must reference a completed/forwarded foreign result")
+        db.execute("UPDATE workers SET model_quality_tier='basic',model_quality_downgraded=1,model_profile_updated_at=? WHERE worker_id=?",(time.time(),worker_id))
+        self.add_event(db,"federated_worker_model_quality_downgraded",{"task_id":task_id,"worker_id":worker_id,"origin":peer_id})
+        return 200,{"worker_id":worker_id,"quality_tier":"basic","updated":True}
+
     def enqueue_federation(self, db, destination, path, payload):
         db.execute("INSERT INTO federation_outbox(destination,path,payload_json,created_at) VALUES(?,?,?,?)",
                    (destination,path,json.dumps(payload,separators=(",",":")),time.time()))
@@ -637,9 +709,9 @@ class Coordinator:
 
     def replicate_task(self, db, task_id, declaration=None):
         if not self.peers: return 0
-        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error,client_device_group,client_network_group FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error,client_device_group,client_network_group,min_model_quality FROM tasks WHERE task_id=?",(task_id,)).fetchone()
         if not task: return
-        assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,lease_until,envelope_json,result_digest,reputation_eligible FROM task_workers WHERE task_id=?",(task_id,))]
+        assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,lease_until,envelope_json,result_digest,reputation_eligible,assigned_model_name,assigned_quantization,assigned_quality_tier FROM task_workers WHERE task_id=?",(task_id,))]
         if declaration is None:
             # Task declaration remains stored in local encrypted task fields only until ACK;
             # callers that need replication pass the original signed declaration.
@@ -647,6 +719,7 @@ class Coordinator:
         snapshot={"task_id":task_id,"owner_id":task["owner_id"],"origin_coord_url":self.public_url,"status":task["status"],"escrow":task["escrow"],
                   "audit_required":bool(task["audit_required"]),"deadline":task["deadline"],"assignments":assignments,
                   "client_device_group":task["client_device_group"],"client_network_group":task["client_network_group"],
+                  "min_model_quality":task["min_model_quality"],
                   "result":json.loads(task["result_json"]) if task["result_json"] else None,"error":task["error"]}
         replica_declaration=declaration
         if task["status"] in ("complete","rejected","expired"):
@@ -963,6 +1036,9 @@ class Coordinator:
             if path == "/v1/federation/reputation" and method == "POST":
                 if role != "federation": raise ApiError(403, "federation authentication required")
                 return self.accept_federated_reputation(db, body, principal)
+            if path == "/v1/federation/model-quality" and method == "POST":
+                if role != "federation": raise ApiError(403,"federation authentication required")
+                return self.accept_federated_quality_downgrade(db,body,principal)
             if method == "GET" and path == "/v1/ledger":
                 after = int((query.get("after") or ["0"])[0])
                 rows = db.execute("SELECT seq,event_json,signature,event_hash FROM ledger WHERE seq>? ORDER BY seq LIMIT 500", (after,)).fetchall()
@@ -970,16 +1046,35 @@ class Coordinator:
             if method == "GET" and path == "/v1/workers":
                 if role != "client": raise ApiError(403, "client signature required")
                 now = time.time()
-                local = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?", (now-30,))]
+                local = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,device_fingerprint,registration_ip,attested_until,attestation_measurement,attestation_simulated,model_name,model_quantization,model_quality_tier FROM workers WHERE last_seen>?", (now-30,))]
                 for item in local:
                     registration_ip=item.pop("registration_ip","")
                     item["network_group"]=("demo:"+item["worker_id"]) if self.allow_shared_ip_demo else (self.network_group(registration_ip) or item["worker_id"])
                     item["home_coord_id"] = self.coordinator_id
                     item["home_coord_url"] = self.public_url
-                remote = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,home_coord_id,home_coord_url,device_fingerprint,network_group FROM remote_workers WHERE last_seen>?", (now-45,))]
+                remote = [dict(r) for r in db.execute("SELECT worker_id,encryption_public_key,signing_public_key,reputation,last_seen,home_coord_id,home_coord_url,device_fingerprint,network_group,model_name,model_quantization,model_quality_tier FROM remote_workers WHERE last_seen>?", (now-45,))]
                 ids = {w["worker_id"] for w in local}
                 merged = local + [w for w in remote if w["worker_id"] not in ids]
                 return 200, {"workers": sorted(merged, key=lambda w: (-w["reputation"], w["worker_id"]))}
+            if method == "POST" and path == "/v1/workers/model-profile":
+                if role!="node" or body.get("worker_id")!=principal:
+                    raise ApiError(403,"registered Worker identity required")
+                try:
+                    profile=validate_profile(body.get("model_name"),body.get("quantization"),body.get("quality_tier"))
+                except ValueError as exc:
+                    raise ApiError(400,str(exc)) from exc
+                existing=db.execute("SELECT model_quality_downgraded FROM workers WHERE worker_id=?",(principal,)).fetchone()
+                if not existing:
+                    raise ApiError(404,"Worker must register before publishing a model profile")
+                effective_tier="basic" if existing["model_quality_downgraded"] else profile["quality_tier"]
+                changed=db.execute("UPDATE workers SET model_name=?,model_quantization=?,model_quality_tier=?,model_profile_updated_at=?,last_seen=? WHERE worker_id=?",
+                                   (profile["model_name"],profile["quantization"],effective_tier,time.time(),time.time(),principal)).rowcount
+                if not changed:
+                    raise ApiError(404,"Worker must register before publishing a model profile")
+                profile["quality_tier"]=effective_tier
+                self.add_event(db,"worker_model_profile_updated",{"worker_id":principal,"model_name":profile["model_name"],
+                                                                    "quantization":profile["quantization"],"quality_tier":effective_tier})
+                return 200,{"worker_id":principal,**profile,"self_reported":True}
             if method == "POST" and path == "/v1/workers/attestation/challenge":
                 if role!="node" or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(principal,)).fetchone():
                     raise ApiError(403,"registered worker identity required")
@@ -1073,12 +1168,12 @@ class Coordinator:
                     replica=db.execute("SELECT owner_id,snapshot_json FROM task_replicas WHERE task_id=? ORDER BY updated_at DESC LIMIT 1",(task_id,)).fetchone()
                     if not replica or replica["owner_id"]!=owner or owner!=principal: raise ApiError(404,"task or replica not found")
                     snap=json.loads(replica["snapshot_json"])
-                    response={"task_id":task_id,"status":snap.get("status","replica_pending"),"audit_required":snap.get("audit_required",False),"escrow":snap.get("escrow",0),"assignments":snap.get("assignments",[]),"error":snap.get("error"),"replica":True,"takeover_active":snap.get("takeover_active",False),"settlement_pending":snap.get("settlement_pending",False),"recovered_by":snap.get("recovered_by"),"recovery_note":snap.get("recovery_note")}
+                    response={"task_id":task_id,"status":snap.get("status","replica_pending"),"audit_required":snap.get("audit_required",False),"escrow":snap.get("escrow",0),"assignments":snap.get("assignments",[]),"min_model_quality":snap.get("min_model_quality","basic"),"error":snap.get("error"),"replica":True,"takeover_active":snap.get("takeover_active",False),"settlement_pending":snap.get("settlement_pending",False),"recovered_by":snap.get("recovered_by"),"recovery_note":snap.get("recovery_note")}
                     if snap.get("result"): response["result"]=snap["result"]
                     return 200,response
                 if owner != row["owner_id"] or owner != principal: raise ApiError(403, "owner mismatch")
-                assignments = db.execute("SELECT worker_id,role,state,attempts,result_digest,worker_coord_url FROM task_workers WHERE task_id=? ORDER BY role", (task_id,)).fetchall()
-                response = {"task_id":task_id,"status":row["status"],"privacy_mode":row["privacy_mode"],"audit_required":bool(row["audit_required"]),"escrow":row["escrow"],"assignments":[dict(a) for a in assignments],"error":row["error"]}
+                assignments = db.execute("SELECT worker_id,role,state,attempts,result_digest,worker_coord_url,assigned_model_name,assigned_quantization,assigned_quality_tier FROM task_workers WHERE task_id=? ORDER BY role", (task_id,)).fetchall()
+                response = {"task_id":task_id,"status":row["status"],"privacy_mode":row["privacy_mode"],"audit_required":bool(row["audit_required"]),"escrow":row["escrow"],"min_model_quality":row["min_model_quality"],"assignments":[dict(a) for a in assignments],"error":row["error"]}
                 if row["result_json"]: response["result"] = json.loads(row["result_json"])
                 return 200, response
             raise ApiError(404, "route not found")
@@ -1103,6 +1198,9 @@ class Coordinator:
         privacy_mode = body.get("privacy_mode")
         if privacy_mode not in ("worker-visible","confidential"):
             raise ApiError(422, "unsupported privacy mode; task rejected without downgrade")
+        minimum_quality=body.get("min_model_quality","basic")
+        if not isinstance(minimum_quality,str) or minimum_quality not in QUALITY_RANK:
+            raise ApiError(400,"min_model_quality must be basic, standard, or high")
         client = db.execute("SELECT encryption_public_key,signing_public_key FROM clients WHERE owner_id=?", (owner,)).fetchone()
         if not client or client["encryption_public_key"] != client_key or client["signing_public_key"] != client_signing_key:
             raise ApiError(401, "task keys do not match registered client keys")
@@ -1111,7 +1209,10 @@ class Coordinator:
         client_network_group=self.network_group(source_ip) if source_ip and source_ip!="unknown" else ""
         envelopes = body.get("envelopes")
         if not isinstance(envelopes, dict) or not envelopes: raise ApiError(400, "envelopes must map worker IDs to encrypted task envelopes")
-        task_fields = {k: body[k] for k in ("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")}
+        signed_keys=("task_id","owner_id","client_public_key","client_signing_public_key","privacy_mode","envelopes")
+        if "min_model_quality" in body:
+            signed_keys=signed_keys+("min_model_quality",)
+        task_fields = {k: body[k] for k in signed_keys}
         try:
             load_ed25519_public(client_signing_key).verify(unb64(body.get("signature", "")), canonical_json(task_fields))
         except Exception as exc:
@@ -1119,8 +1220,10 @@ class Coordinator:
         if db.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone(): raise ApiError(409, "task_id already exists")
         now=time.time()
         candidates=[]
-        for row in db.execute("SELECT worker_id,reputation,registration_ip,device_fingerprint,attested_until,attestation_measurement,attestation_simulated FROM workers WHERE last_seen>?",(now-30,)):
+        for row in db.execute("SELECT worker_id,reputation,registration_ip,device_fingerprint,attested_until,attestation_measurement,attestation_simulated,model_name,model_quantization,model_quality_tier FROM workers WHERE last_seen>?",(now-30,)):
             if row["worker_id"] not in envelopes or not self.worker_has_capacity(db,row["worker_id"],row["reputation"],now):
+                continue
+            if not meets_minimum(row["model_quality_tier"],minimum_quality):
                 continue
             if privacy_mode=="confidential" and (not row["attested_until"] or row["attested_until"]<=now or (row["attestation_simulated"] and not self.allow_simulated_attestation)):
                 continue
@@ -1128,17 +1231,18 @@ class Coordinator:
                                "home_coord_url":self.public_url,"device_group":row["device_fingerprint"] or row["worker_id"],
                                "network_group":("demo:"+row["worker_id"]) if self.allow_shared_ip_demo else (self.network_group(row["registration_ip"]) if self.admission_group_key else (row["registration_ip"] or row["worker_id"])),
                                "affinity_network_group":self.network_group(row["registration_ip"]) if row["registration_ip"] else "",
-                               "attestation_measurement":row["attestation_measurement"],"attestation_simulated":bool(row["attestation_simulated"])})
+                               "attestation_measurement":row["attestation_measurement"],"attestation_simulated":bool(row["attestation_simulated"]),
+                               "model_name":row["model_name"],"model_quantization":row["model_quantization"],"model_quality_tier":row["model_quality_tier"]})
         if privacy_mode=="worker-visible":
-            for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url,device_fingerprint,network_group FROM remote_workers WHERE last_seen>?",(now-45,)):
-                if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates}:
+            for row in db.execute("SELECT worker_id,reputation,home_coord_id,home_coord_url,device_fingerprint,network_group,model_name,model_quantization,model_quality_tier FROM remote_workers WHERE last_seen>?",(now-45,)):
+                if row["worker_id"] in envelopes and row["worker_id"] not in {c["worker_id"] for c in candidates} and meets_minimum(row["model_quality_tier"],minimum_quality):
                     candidates.append({**dict(row),"device_group":row["device_fingerprint"] or row["worker_id"],
                                        "network_group":row["network_group"] or row["worker_id"],
                                        "affinity_network_group":row["network_group"],"attestation_simulated":False})
         if not candidates:
             if privacy_mode=="confidential":
                 raise ApiError(409,"no online worker has a fresh, trusted attestation for the requested measurement")
-            raise ApiError(409,"no eligible online workers: check worker availability, envelopes, and admission capacity")
+            raise ApiError(409,f"no eligible online workers meet minimum model quality '{minimum_quality}'; check declarations, availability, envelopes, and capacity")
         workloads={c["worker_id"]:db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND (t.status IN ('pending','running') OR (t.status='complete' AND t.created_at>?))",(c["worker_id"],now-3600)).fetchone()[0] for c in candidates}
         if self.audit_probability >= 1.0:
             chosen=select_independent_workers(candidates,workloads,3)
@@ -1163,15 +1267,16 @@ class Coordinator:
         if any(not isinstance(envelopes.get(c["worker_id"]),dict) for c,_ in selected): raise ApiError(400,"missing assigned worker envelope")
         deadline=now+self.task_timeout
         db.execute("UPDATE accounts SET balance=balance-? WHERE account_id=?",(fee,owner))
-        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,client_device_group,client_network_group,privacy_mode,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
-                   (task_id,owner,client_key,client_signing_key,client_device_group,client_network_group,privacy_mode,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
+        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,client_device_group,client_network_group,privacy_mode,min_model_quality,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
+                   (task_id,owner,client_key,client_signing_key,client_device_group,client_network_group,privacy_mode,minimum_quality,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
         for candidate,role_name in selected:
             associated=(candidate["worker_id"]==owner or
                         bool(client_device_group and candidate.get("device_group")==client_device_group) or
                         bool(client_network_group and candidate.get("affinity_network_group")==client_network_group))
-            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json,reputation_eligible) VALUES(?,?,?,?,?,?)",
+            db.execute("INSERT INTO task_workers(task_id,worker_id,role,worker_coord_url,envelope_json,reputation_eligible,assigned_model_name,assigned_quantization,assigned_quality_tier) VALUES(?,?,?,?,?,?,?,?,?)",
                        (task_id,candidate["worker_id"],role_name,candidate["home_coord_url"],
-                        json.dumps(envelopes[candidate["worker_id"]],separators=(",",":")),int(not associated)))
+                        json.dumps(envelopes[candidate["worker_id"]],separators=(",",":")),int(not associated),
+                        candidate["model_name"],candidate["model_quantization"],candidate["model_quality_tier"]))
         self.add_event(db,"task_escrowed",{"task_id":task_id,"owner_id":owner,"amount":fee,"workers":[c["worker_id"] for c,_ in selected],"audit":audit,"deadline":deadline})
         remote_groups={}
         for candidate,role_name in selected:
@@ -1219,6 +1324,12 @@ class Coordinator:
         if not isinstance(result_digest,str) or len(result_digest)!=64 or not isinstance(package,dict): raise ApiError(400,"malformed result")
         worker=db.execute("SELECT signing_public_key FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
         fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
+        profile_keys=("model_name","quantization","quality_tier")
+        if any(key in body for key in profile_keys):
+            if not all(key in body for key in profile_keys): raise ApiError(400,"incomplete runtime model profile")
+            try: observed=validate_profile(body["model_name"],body["quantization"],body["quality_tier"])
+            except ValueError as exc: raise ApiError(400,"invalid runtime model profile") from exc
+            fields.update({"model_name":observed["model_name"],"quantization":observed["quantization"],"quality_tier":observed["quality_tier"]})
         try: load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
         except Exception as exc: raise ApiError(401,"invalid worker result signature") from exc
         record={**fields,"signature":signature}
@@ -1254,7 +1365,7 @@ class Coordinator:
 
     def submit_result(self, db, task_id, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
-        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,tw.reputation_eligible,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
+        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,tw.reputation_eligible,tw.assigned_model_name,tw.assigned_quantization,tw.assigned_quality_tier,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json,t.min_model_quality FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
         if not row: raise ApiError(403,"worker is not assigned to this task")
         remote_assignment=row["worker_coord_url"] and row["worker_coord_url"].rstrip("/")!=self.public_url
         valid_lease=row["state"]=="leased" or (remote_assignment and row["state"]=="queued")
@@ -1265,10 +1376,39 @@ class Coordinator:
         if not worker: worker=db.execute("SELECT signing_public_key FROM remote_workers WHERE worker_id=?",(worker_id,)).fetchone()
         if not worker: raise ApiError(401,"worker signing key is not known to this coordinator")
         fields={"task_id":task_id,"worker_id":worker_id,"result_digest":result_digest,"encrypted_result":package}
+        profile_keys=("model_name","quantization","quality_tier")
+        if any(key in body for key in profile_keys):
+            if not all(key in body for key in profile_keys):
+                raise ApiError(400,"incomplete runtime model profile")
+            try:
+                observed=validate_profile(body["model_name"],body["quantization"],body["quality_tier"])
+            except ValueError as exc:
+                raise ApiError(400,"invalid runtime model profile") from exc
+            fields.update({"model_name":observed["model_name"],"quantization":observed["quantization"],"quality_tier":observed["quality_tier"]})
+        else:
+            observed=None
         try: load_ed25519_public(worker[0]).verify(unb64(signature),canonical_json(fields))
         except Exception as exc: raise ApiError(401,"invalid worker result signature") from exc
         if set(package)!={"nonce","ciphertext","wrapped_key"}: raise ApiError(400,"malformed encrypted result envelope")
         record={**fields,"signature":signature}
+        if observed and random.random()<self.model_quality_audit_probability:
+            mismatch=(observed["model_name"]!=row["assigned_model_name"] or
+                      observed["quantization"]!=row["assigned_quantization"] or
+                      observed["quality_tier"]!=row["assigned_quality_tier"])
+            db.execute("INSERT OR REPLACE INTO model_quality_audits(task_id,worker_id,claimed_model_name,claimed_quantization,claimed_quality_tier,observed_model_name,observed_quantization,observed_quality_tier,mismatch,audited_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (task_id,worker_id,row["assigned_model_name"],row["assigned_quantization"],row["assigned_quality_tier"],observed["model_name"],observed["quantization"],observed["quality_tier"],int(mismatch),time.time()))
+            if mismatch:
+                db.execute("UPDATE task_workers SET reputation_eligible=0 WHERE task_id=? AND worker_id=?",(task_id,worker_id))
+                db.execute("UPDATE workers SET model_quality_tier='basic',model_quality_downgraded=1,model_profile_updated_at=? WHERE worker_id=?",(time.time(),worker_id))
+                db.execute("UPDATE remote_workers SET model_quality_tier='basic' WHERE worker_id=?",(worker_id,))
+                if remote_assignment:
+                    remote=db.execute("SELECT home_coord_url FROM remote_workers WHERE worker_id=?",(worker_id,)).fetchone()
+                    if remote:
+                        self.enqueue_federation(db,remote["home_coord_url"],"/v1/federation/model-quality",
+                                                {"task_id":task_id,"worker_id":worker_id,"quality_tier":"basic","origin_coord_id":self.coordinator_id})
+                self.add_event(db,"worker_model_quality_downgraded",{"task_id":task_id,"worker_id":worker_id,
+                                                                       "claimed_model":row["assigned_model_name"],
+                                                                       "observed_model":observed["model_name"]})
         db.execute("UPDATE task_workers SET state='submitted',result_json=?,result_digest=?,lease_until=NULL WHERE task_id=? AND worker_id=?",(json.dumps(record,separators=(",",":")),result_digest,task_id,worker_id))
         assignments=db.execute("SELECT worker_id,role,state,result_json,result_digest,worker_coord_url,reputation_eligible FROM task_workers WHERE task_id=? AND state!='expired'",(task_id,)).fetchall()
         declaration=json.loads(row["declaration_json"]) if row["declaration_json"] else None

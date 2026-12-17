@@ -98,6 +98,27 @@ class FederatedCoordinatorTests(unittest.TestCase):
         with self.assertRaises(FederationError):
             post_json(self.a.public_url,"/v1/federation/snapshot",{"coordinator_id":"coord-b"},attacker,"coord-b")
 
+    def test_worker_model_profile_is_signed_validated_and_federated(self):
+        _,profile=request_json(self.b.public_url,"POST","/v1/workers/model-profile",
+                                {"worker_id":"worker-b","model_name":"llama-3","quantization":"Q4_K_M","quality_tier":"high"},
+                                identity=("node","worker-b",self.worker_sign))
+        self.assertEqual(profile["quality_tier"],"high")
+        self.assertTrue(profile["self_reported"])
+        with self.b.connect() as db:
+            db.execute("UPDATE workers SET model_quality_tier='basic',model_quality_downgraded=1 WHERE worker_id='worker-b'")
+        _,locked=request_json(self.b.public_url,"POST","/v1/workers/model-profile",
+                              {"worker_id":"worker-b","model_name":"llama-3","quantization":"Q4_K_M","quality_tier":"high"},
+                              identity=("node","worker-b",self.worker_sign))
+        self.assertEqual(locked["quality_tier"],"basic")
+        self.b.sync_snapshot()
+        with self.a.connect() as db:
+            remote=db.execute("SELECT model_name,model_quantization,model_quality_tier FROM remote_workers WHERE worker_id='worker-b'").fetchone()
+        self.assertEqual(tuple(remote),("llama-3","Q4_K_M","basic"))
+        with self.assertRaises(ApiClientError):
+            request_json(self.b.public_url,"POST","/v1/workers/model-profile",
+                         {"worker_id":"worker-b","model_name":"bad","quantization":"Q4","quality_tier":"admin"},
+                         identity=("node","worker-b",self.worker_sign))
+
     def test_worker_claim_uses_bounded_outbound_long_poll(self):
         import time
         started=time.monotonic()

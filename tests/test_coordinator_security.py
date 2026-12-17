@@ -55,7 +55,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             self.coord.register_client(db, registration)
 
-    def _create_task(self, task_id, privacy_mode="worker-visible", source_ip=""):
+    def _create_task(self, task_id, privacy_mode="worker-visible", source_ip="",min_model_quality="basic"):
         with self.coord.connect() as db:
             self.coord.ensure_account(db, self.owner)
             db.execute("UPDATE accounts SET balance=20 WHERE account_id=?", (self.owner,))
@@ -66,6 +66,8 @@ class CoordinatorSecurityTests(unittest.TestCase):
                 "client_public_key": self.client_pub,
                 "client_signing_public_key": self.client_sign_pub,
                 "privacy_mode": privacy_mode, "envelopes": envelopes}
+        if min_model_quality!="basic":
+            task["min_model_quality"]=min_model_quality
         task["signature"] = b64(self.client_sign.sign(canonical_json(task)))
         with self.coord.connect() as db:
             return self.coord.submit_task(db, task,source_ip)
@@ -109,13 +111,15 @@ class CoordinatorSecurityTests(unittest.TestCase):
             self.coord.register_worker(db,reg,source_ip="198.51.100.44")
         self.workers[worker_id]=(enc,sign)
 
-    def _signed_result(self, task_id, worker_id, result_digest):
+    def _signed_result(self, task_id, worker_id, result_digest, profile=None):
         _, signing = self.workers[worker_id]
         fields = {"task_id": task_id, "worker_id": worker_id,
                   "result_digest": result_digest,
                   "encrypted_result": {"nonce": b64(b"n" * 12),
                                        "ciphertext": b64(b"ciphertext"),
                                        "wrapped_key": b64(b"wrapped-key")}}
+        if profile:
+            fields.update(profile)
         return {**fields, "signature": b64(signing.sign(canonical_json(fields)))}
 
     def test_new_workers_start_at_zero_and_have_one_active_task_limit(self):
@@ -246,6 +250,37 @@ class CoordinatorSecurityTests(unittest.TestCase):
             code,result=self.coord.submit_result(db,"no-audit-no-reputation",self._signed_result("no-audit-no-reputation",worker_id,"d"*64))
             self.assertEqual(result["status"],"complete")
             self.assertEqual(db.execute("SELECT reputation FROM workers WHERE worker_id=?",(worker_id,)).fetchone()[0],0.0)
+
+    def test_minimum_model_quality_filters_worker_admission(self):
+        with self.coord.connect() as db:
+            db.execute("UPDATE workers SET model_name='small-model',model_quantization='Q4',model_quality_tier='basic'")
+        with self.assertRaises(ApiError) as caught:
+            self._create_task("requires-high-tier",min_model_quality="high")
+        self.assertEqual(caught.exception.status,409)
+        with self.coord.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM tasks WHERE task_id='requires-high-tier'").fetchone())
+            db.execute("UPDATE workers SET model_name='large-model',model_quantization='Q8',model_quality_tier='high'")
+        _,accepted=self._create_task("accepts-high-tier",min_model_quality="high")
+        self.assertEqual(len(accepted["assigned_workers"]),3)
+        with self.coord.connect() as db:
+            tiers=[row[0] for row in db.execute("SELECT assigned_quality_tier FROM task_workers WHERE task_id='accepts-high-tier'")]
+        self.assertEqual(tiers,["high"]*3)
+
+    def test_sampled_runtime_profile_mismatch_downgrades_worker_tier(self):
+        self.coord.model_quality_audit_probability=1.0
+        with self.coord.connect() as db:
+            db.execute("UPDATE workers SET model_name='declared-llm',model_quantization='Q8',model_quality_tier='standard'")
+        _,accepted=self._create_task("sampled-profile-audit",min_model_quality="standard")
+        worker_id=accepted["assigned_workers"][0]
+        profile={"model_name":"placeholder-v1","quantization":"unknown","quality_tier":"basic"}
+        with self.coord.connect() as db:
+            self.coord.claim_task(db,{"worker_id":worker_id})
+            _,result=self.coord.submit_result(db,"sampled-profile-audit",self._signed_result("sampled-profile-audit",worker_id,"e"*64,profile))
+            self.assertEqual(result["status"],"running")
+            self.assertEqual(db.execute("SELECT model_quality_tier FROM workers WHERE worker_id=?",(worker_id,)).fetchone()[0],"basic")
+            audit=db.execute("SELECT mismatch FROM model_quality_audits WHERE task_id=? AND worker_id=?",("sampled-profile-audit",worker_id)).fetchone()
+            self.assertEqual(audit[0],1)
+            self.assertEqual(db.execute("SELECT reputation_eligible FROM task_workers WHERE task_id=? AND worker_id=?",("sampled-profile-audit",worker_id)).fetchone()[0],0)
 
     def test_low_reputation_hourly_completion_limit_is_three(self):
         for index in range(3):
