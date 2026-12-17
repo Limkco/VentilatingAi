@@ -82,8 +82,18 @@ class FederatedCoordinatorTests(unittest.TestCase):
         self.assertEqual(caught.exception.code,426)
         payload=json.loads(caught.exception.read().decode("utf-8"))
         self.assertEqual(payload["code"],"protocol_incompatible")
+        self.assertEqual(payload["error_code"],"VAI-1426")
         self.assertIn(1,payload["supported_protocols"])
         self.assertEqual(payload["required_protocol"],1)
+
+    def test_http_errors_include_stable_user_facing_code(self):
+        request=Request(self.a.public_url+"/v1/tasks/task-1?owner=alice",headers={"X-VAI-Protocol":"1"})
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(request,timeout=2)
+        payload=json.loads(caught.exception.read().decode("utf-8"))
+        self.assertEqual(caught.exception.code,401)
+        self.assertEqual(payload["error_code"],"VAI-1401")
+        self.assertIn("error",payload)
 
     def test_replica_delete_is_scoped_to_authenticated_origin(self):
         with self.b.connect() as db:

@@ -143,6 +143,6 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
 
-v0.6.0 已发布，包含自报模型质量档位、签名模板插件、签名节点更新及本地隐私审计日志；运维边界与升级步骤见 [`docs/upgrade-0.6.0.md`](docs/upgrade-0.6.0.md)。模型与量化信息并非硬件证明，插件只支持声明式模板，不执行第三方代码。v0.7.0 开发线补充协议版本协商、签名网络参数、举报与申诉记录，以及本地数据导出和注销能力，详见 [`docs/protocol-governance-abuse-privacy.md`](docs/protocol-governance-abuse-privacy.md)。
+v0.6.0 已发布，包含自报模型质量档位、签名模板插件、签名节点更新及本地隐私审计日志；运维边界与升级步骤见 [`docs/upgrade-0.6.0.md`](docs/upgrade-0.6.0.md)。模型与量化信息并非硬件证明，插件只支持声明式模板，不执行第三方代码。v0.7.0 已发布，补充协议版本协商、签名网络参数、举报与申诉记录，以及本地数据导出和注销能力，详见 [`docs/protocol-governance-abuse-privacy.md`](docs/protocol-governance-abuse-privacy.md)。v0.8.0 开发线推进端到端冒烟测试、统一错误码、节点空闲资源控制；本地一键流程为 `python scripts/smoke_e2e.py`，资源策略见 [`docs/worker-resource-budgets.md`](docs/worker-resource-budgets.md)，到 1.0 的硬性验收项见 [`docs/roadmap-to-1.0.md`](docs/roadmap-to-1.0.md) 与 [`docs/error-codes.md`](docs/error-codes.md)。
 
 用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，公网种子协调器部署见 [`docs/coordinator-deployment.md`](docs/coordinator-deployment.md)，点数流转与模拟见 [`docs/point-economy.md`](docs/point-economy.md)，安全审查见 [`docs/security-review.md`](docs/security-review.md)。英语说明见 [`README.en.md`](README.en.md)。贡献及私密漏洞披露见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`SECURITY.md`](SECURITY.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。

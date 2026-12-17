@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 
 from .crypto import b64, canonical_json, digest
 from .protocol import PROTOCOL_VERSION
+from .error_codes import format_http_error
 
 
 class ApiClientError(RuntimeError):
@@ -56,6 +57,6 @@ def request_json(base_url: str, method: str, path: str, payload=None, *, identit
             detail = json.loads(exc.read().decode("utf-8"))
         except Exception:
             detail = {"error": str(exc)}
-        raise ApiClientError(f"HTTP {exc.code}: {detail.get('error', detail)}") from exc
+        raise ApiClientError(format_http_error(exc.code,detail.get("error",detail))) from exc
     except (URLError, TimeoutError) as exc:
-        raise ApiClientError(str(exc)) from exc
+        raise ApiClientError(f"VAI-1503 Coordinator connection failed: {exc}") from exc

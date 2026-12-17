@@ -24,6 +24,8 @@ from .plugins import install_plugin, list_plugins, remove_plugin, render_plugin_
 from .privacy_audit import PrivacyAuditLog
 from .governance import verify_and_store_peer_governance
 from .privacy_export import export_and_delete_user_data
+from .error_codes import error_code_for_status
+from .cli import VAIArgumentParser
 
 
 def coordinator_entries(args):
@@ -66,7 +68,7 @@ def client_context(args, owner):
             try:
                 verify_and_store_peer_governance(governance,args.governance_public_key,state_dir)
             except (ValueError,OSError) as exc:
-                raise SystemExit(f"Coordinator network governance rejected: {exc}") from exc
+                raise SystemExit(f"VAI-5101 Coordinator network governance rejected: {exc}") from exc
             request_json(url, "POST", "/v1/clients/register", registration, ca_cert=args.ca_cert)
             registered += 1
         except ApiClientError as exc:
@@ -76,7 +78,7 @@ def client_context(args, owner):
         except FederationError:
             continue
     if not registered and not getattr(args,"_allow_offline",False):
-        raise SystemExit("No seed coordinator is reachable for client registration")
+        raise SystemExit("VAI-1503 No seed coordinator is reachable for client registration; check seed URLs, network, TLS, and coordinator health")
     return encryption_key, signing_key, ("client", owner, signing_key)
 
 
@@ -93,27 +95,29 @@ def request_any(args, method, path, payload, identity):
             last_error = exc
         except FederationError as exc:
             last_error = exc
-    raise last_error or ApiClientError("no coordinator seeds configured")
+    raise last_error or ApiClientError("VAI-1503 no coordinator seeds configured")
 
 
 def friendly_api_error(exc):
     text=str(exc)
     if "HTTP 402" in text:
-        return "点数不足：先通过已完成任务获得点数，或仅在本机开发演示中使用 grant-demo。"
+        return f"{error_code_for_status(402)} 点数不足：先通过已完成任务获得点数，或仅在本机开发演示中使用 grant-demo。"
     if "HTTP 429" in text:
-        return "请求触发速率/节点容量限制：稍后重试，或减少并发任务。"
+        return f"{error_code_for_status(429)} 请求触发速率/节点容量限制：稍后重试，或减少并发任务。"
     if "HTTP 422" in text:
-        return "当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
+        return f"{error_code_for_status(422)} 当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
     if "HTTP 426" in text or "protocol_incompatible" in text:
-        return "协议版本不兼容：升级客户端、Worker 或 Coordinator，并确认双方支持相同 API protocol。"
-    if "HTTP 401" in text or "fingerprint" in text.lower():
-        return "身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
+        return f"{error_code_for_status(426)} 协议版本不兼容：升级客户端、Worker 或 Coordinator，并确认双方支持相同 API protocol。"
+    if any(marker in text.lower() for marker in ("fingerprint mismatch","pin mismatch","pinned public-key fingerprint")):
+        return "VAI-5102 协调器指纹校验失败：通过独立可信渠道核对种子 URL、协调器 ID 和 SHA-256 指纹。"
+    if "HTTP 401" in text:
+        return f"{error_code_for_status(401)} 身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
     if "HTTP 409" in text and any(marker in text.lower() for marker in ("capacity","eligible","attestation","distinct devices","network addresses")):
-        return "当前没有满足隐私与独立性要求的节点：检查在线数量、attestation 证明、不同设备/IP 组和容量后重试。"
+        return f"{error_code_for_status(409)} 当前没有满足隐私与独立性要求的节点：检查在线数量、attestation 证明、不同设备/IP 组和容量后重试。"
     if "HTTP 409" in text:
-        return "请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
+        return f"{error_code_for_status(409)} 请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
     if "urlopen" in text.lower() or "connection" in text.lower() or "timed out" in text.lower():
-        return "协调器暂时不可达：检查种子地址、网络和 TLS 证书后重试。"
+        return f"VAI-1503 协调器暂时不可达：检查种子地址、网络和 TLS 证书后重试。"
     return text
 
 
@@ -335,7 +339,7 @@ def command_ask(args, encryption_key, signing_key, identity):
 
 def main():
     from . import __version__
-    parser = argparse.ArgumentParser(description="VentilatingAI owner client")
+    parser = VAIArgumentParser(description="VentilatingAI owner client")
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", default="http://127.0.0.1:8787")
     parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin when --coordinator is not in the seed file")
@@ -424,7 +428,10 @@ def main():
         owner = getattr(args, "owner", "alice")
         if args.command=="export-and-delete":
             destination=args.output or Path(f"vai-export-{owner}.zip")
-            result=export_and_delete_user_data(args.state_dir,owner,destination)
+            try:
+                result=export_and_delete_user_data(args.state_dir,owner,destination)
+            except (OSError,ValueError) as exc:
+                raise SystemExit(f"VAI-1200 Local export/delete failed; source data is retained unless deletion had already begun: {exc}") from exc
             print(json.dumps(result,ensure_ascii=False,indent=2))
             return
         if args.command=="audit":
@@ -468,6 +475,8 @@ def main():
             print(json.dumps(status, ensure_ascii=False, indent=2))
     except (ApiClientError,FederationError) as exc:
         raise SystemExit(friendly_api_error(exc)) from exc
+    except (OSError,ValueError) as exc:
+        raise SystemExit(f"VAI-1200 Local client state or configuration error: {exc}") from exc
 
 
 if __name__ == "__main__":

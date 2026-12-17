@@ -9,10 +9,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ventilating_ai.crypto import b64,canonical_json
 from ventilating_ai.governance import CONFIG_FORMAT_VERSION,validate_parameters
+from ventilating_ai.cli import VAIArgumentParser
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=VAIArgumentParser(description=__doc__)
     parser.add_argument("--version",type=int,required=True)
     parser.add_argument("--effective-at",type=float,required=True,help="UTC Unix timestamp")
     parser.add_argument("--parameters",type=Path,required=True,help="JSON object with every supported parameter")
