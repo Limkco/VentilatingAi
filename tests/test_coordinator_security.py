@@ -390,6 +390,28 @@ class CoordinatorSecurityTests(unittest.TestCase):
             balance=db.execute("SELECT balance FROM accounts WHERE account_id='worker-a'").fetchone()[0]
         self.assertEqual(balance,0)
 
+    def test_abuse_report_lowers_reputation_and_worker_can_appeal(self):
+        self._create_task("abuse-task")
+        with self.coord.connect() as db:
+            worker=db.execute("SELECT worker_id FROM task_workers WHERE task_id=? LIMIT 1",("abuse-task",)).fetchone()[0]
+            db.execute("UPDATE tasks SET status='complete' WHERE task_id=?",("abuse-task",))
+            db.execute("UPDATE task_workers SET result_digest='result-digest' WHERE task_id=? AND worker_id=?",("abuse-task",worker))
+            status,report=self.coord.report_worker_result(db,"abuse-task",{
+                "worker_id":worker,"reason_code":"incorrect_result","details":"bad result"},self.owner)
+            self.assertEqual(status,201)
+            with self.assertRaises(ApiError) as duplicate:
+                self.coord.report_worker_result(db,"abuse-task",{
+                    "worker_id":worker,"reason_code":"other","details":"duplicate"},self.owner)
+            self.assertEqual(duplicate.exception.status,409)
+            status,appeal=self.coord.submit_worker_appeal(db,worker,{
+                "report_id":report["report_id"],"statement":"Please review the result evidence."})
+            self.assertEqual(status,201)
+            self.assertEqual(appeal["status"],"pending_review")
+            delta=db.execute("SELECT delta FROM reputation_changes WHERE task_id=? AND worker_id=?",("abuse-task",worker)).fetchone()[0]
+            stored=db.execute("SELECT status FROM abuse_reports WHERE report_id=?",(report["report_id"],)).fetchone()[0]
+            self.assertEqual(delta,-0.1)
+            self.assertEqual(stored,"appealed")
+
     def test_escrow_timeout_refunds_once_and_persists(self):
         self._create_task("expires")
         with self.coord.connect() as db:

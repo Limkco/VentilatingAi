@@ -28,6 +28,8 @@ from .federation import (FederationError, load_or_create_federation_key, post_js
                          public_key_fingerprint, read_seed_entries, verify_federation_request)
 from .attestation import AttestationError, verify_attestation, load_pem_certificates
 from .quality import QUALITY_RANK, meets_minimum, validate_profile
+from .protocol import compatibility_error, PROTOCOL_VERSION
+from .governance import DEFAULT_PARAMETERS, verify_governance_config, load_governance_file
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -90,7 +92,8 @@ CREATE TABLE IF NOT EXISTS tasks (
  task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, client_public_key TEXT NOT NULL,
  client_signing_public_key TEXT NOT NULL, client_device_group TEXT NOT NULL DEFAULT '',
  client_network_group TEXT NOT NULL DEFAULT '', privacy_mode TEXT NOT NULL DEFAULT 'worker-visible',
- min_model_quality TEXT NOT NULL DEFAULT 'basic', status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
+ min_model_quality TEXT NOT NULL DEFAULT 'basic', price_per_worker INTEGER NOT NULL DEFAULT 1,
+ status TEXT NOT NULL, escrow INTEGER NOT NULL, audit_required INTEGER NOT NULL,
  created_at REAL NOT NULL, deadline REAL NOT NULL, result_json TEXT, error TEXT,
  declaration_json TEXT
 );
@@ -131,6 +134,22 @@ CREATE TABLE IF NOT EXISTS model_quality_audits (
  observed_quality_tier TEXT NOT NULL, mismatch INTEGER NOT NULL, audited_at REAL NOT NULL,
  PRIMARY KEY(task_id,worker_id)
 );
+CREATE TABLE IF NOT EXISTS abuse_reports (
+ report_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, owner_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+ reason_code TEXT NOT NULL, details TEXT NOT NULL, result_digest TEXT NOT NULL,
+ reputation_delta REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
+ review_note TEXT, UNIQUE(task_id,owner_id,worker_id)
+);
+CREATE TABLE IF NOT EXISTS worker_appeals (
+ appeal_id TEXT PRIMARY KEY, report_id TEXT NOT NULL UNIQUE, worker_id TEXT NOT NULL,
+ statement TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
+ decision_at REAL, decision_note TEXT,
+ FOREIGN KEY(report_id) REFERENCES abuse_reports(report_id)
+);
+CREATE TABLE IF NOT EXISTS federation_reputation_events (
+ change_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+ delta REAL NOT NULL, created_at REAL NOT NULL
+);
 """
 
 
@@ -161,7 +180,7 @@ class Coordinator:
                  audit_probability=1.0, task_timeout=300, coordinator_id="coord-local",
                  public_url="http://127.0.0.1:8787", peers=None, peer_fingerprints=None, peer_ids_by_url=None,
                  attestation_roots=None, allowed_measurements=None, allow_simulated_attestation=False,
-                 admission_group_key=None, allow_shared_ip_demo=False):
+                 admission_group_key=None, allow_shared_ip_demo=False, governance_config=None):
         database.parent.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.database = database
@@ -182,6 +201,13 @@ class Coordinator:
             raise ValueError("admission group key must contain at least 32 bytes")
         self.allow_shared_ip_demo = bool(allow_shared_ip_demo)
         self.model_quality_audit_probability=0.2
+        self.governance_config=governance_config
+        self.base_network_parameters=DEFAULT_PARAMETERS.copy()
+        self.base_network_parameters["audit_probability"]=float(audit_probability)
+        self.base_network_parameters["task_timeout_seconds"]=int(task_timeout)
+        self.network_parameters=self.base_network_parameters.copy()
+        self.governance_version=0
+        self.refresh_governance()
         self.federation_key = load_or_create_federation_key(data_dir)
         self.federation_fingerprint = public_key_fingerprint(public_pem(self.federation_key.public_key()))
         self.local_group_key=self.federation_key.private_bytes(serialization.Encoding.Raw,PrivateFormat.Raw,NoEncryption())
@@ -190,6 +216,18 @@ class Coordinator:
         with self.connect() as db:
             db.executescript(SCHEMA)
             self._migrate(db)
+
+    def refresh_governance(self,now=None):
+        now=time.time() if now is None else now
+        config=self.governance_config
+        if config and config.get("effective_at",float("inf"))<=now:
+            self.network_parameters=dict(config["parameters"])
+            self.governance_version=config["version"]
+        else:
+            self.network_parameters=self.base_network_parameters.copy()
+            self.governance_version=0
+        self.audit_probability=self.network_parameters["audit_probability"]
+        self.task_timeout=self.network_parameters["task_timeout_seconds"]
 
     def connect(self):
         db = sqlite3.connect(self.database, timeout=15, isolation_level="IMMEDIATE")
@@ -205,7 +243,8 @@ class Coordinator:
                                   ("deadline", "REAL NOT NULL DEFAULT 0"),
                                   ("client_device_group", "TEXT NOT NULL DEFAULT ''"),
                                   ("client_network_group", "TEXT NOT NULL DEFAULT ''"),
-                                  ("min_model_quality", "TEXT NOT NULL DEFAULT 'basic'")):
+                                  ("min_model_quality", "TEXT NOT NULL DEFAULT 'basic'"),
+                                  ("price_per_worker", "INTEGER NOT NULL DEFAULT 1")):
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {declaration}")
         db.execute("UPDATE tasks SET deadline=created_at+300 WHERE deadline=0")
@@ -645,7 +684,7 @@ class Coordinator:
         task_id=self._id(body.get("task_id"),"task_id")
         worker_id=self._id(body.get("worker_id"),"worker_id")
         amount=body.get("amount")
-        if amount!=1 or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+        if isinstance(amount,bool) or not isinstance(amount,int) or not 1<=amount<=100 or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
             raise ApiError(400,"invalid remote worker credit")
         earned=db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=? AND origin_coord_id=? AND state='complete' AND completed_at IS NOT NULL",(task_id,worker_id,peer_id)).fetchone()
         if not earned:
@@ -661,7 +700,7 @@ class Coordinator:
         task_id=self._id(body.get("task_id"),"task_id")
         worker_id=self._id(body.get("worker_id"),"worker_id")
         delta=body.get("delta")
-        if delta not in (-0.15,0.02) or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
+        if delta not in (-0.15,-0.1,0.02) or not db.execute("SELECT 1 FROM workers WHERE worker_id=?",(worker_id,)).fetchone():
             raise ApiError(400,"invalid federated reputation update")
         earned=db.execute("SELECT 1 FROM foreign_tasks WHERE task_id=? AND worker_id=? AND origin_coord_id=? AND state='complete' AND completed_at IS NOT NULL",(task_id,worker_id,peer_id)).fetchone()
         if not earned: raise ApiError(403,"reputation changes require a completed task confirmed by this coordinator")
@@ -709,7 +748,7 @@ class Coordinator:
 
     def replicate_task(self, db, task_id, declaration=None):
         if not self.peers: return 0
-        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error,client_device_group,client_network_group,min_model_quality FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        task=db.execute("SELECT owner_id,status,escrow,audit_required,deadline,result_json,error,client_device_group,client_network_group,min_model_quality,price_per_worker FROM tasks WHERE task_id=?",(task_id,)).fetchone()
         if not task: return
         assignments=[dict(r) for r in db.execute("SELECT worker_id,role,worker_coord_url,state,lease_until,envelope_json,result_digest,reputation_eligible,assigned_model_name,assigned_quantization,assigned_quality_tier FROM task_workers WHERE task_id=?",(task_id,))]
         if declaration is None:
@@ -719,7 +758,7 @@ class Coordinator:
         snapshot={"task_id":task_id,"owner_id":task["owner_id"],"origin_coord_url":self.public_url,"status":task["status"],"escrow":task["escrow"],
                   "audit_required":bool(task["audit_required"]),"deadline":task["deadline"],"assignments":assignments,
                   "client_device_group":task["client_device_group"],"client_network_group":task["client_network_group"],
-                  "min_model_quality":task["min_model_quality"],
+                  "min_model_quality":task["min_model_quality"],"price_per_worker":task["price_per_worker"],
                   "result":json.loads(task["result_json"]) if task["result_json"] else None,"error":task["error"]}
         replica_declaration=declaration
         if task["status"] in ("complete","rejected","expired"):
@@ -746,7 +785,7 @@ class Coordinator:
     def authorize(self, method, target, headers, raw_body):
         """Verify replay-protected request signature. Only health/key bootstrap are public."""
         path = urlparse(target).path
-        if (method == "GET" and path in ("/health", "/v1/network/health", "/v1/ledger/public-key", "/v1/coordinator/public-key")) or path in (
+        if (method == "GET" and path in ("/health", "/v1/network/health", "/v1/ledger/public-key", "/v1/coordinator/public-key", "/v1/network/parameters", "/v1/protocol")) or path in (
                 "/v1/workers/register", "/v1/clients/register"):
             return None
         if path.startswith("/v1/federation/"):
@@ -989,11 +1028,21 @@ class Coordinator:
         return len(rows)
 
     def handle(self, method, path, query, body, auth, source_ip="unknown"):
+        self.refresh_governance()
         with self.lock, self.connect() as db:
             self.expire_tasks(db)
             role, principal = auth if auth else (None, None)
             if method == "GET" and path == "/health":
                 return 200, {"ok": True, "service": "ventilating-ai-coordinator"}
+            if method=="GET" and path=="/v1/protocol":
+                from . import __version__
+                return 200,{"protocol_version":PROTOCOL_VERSION,"software_version":__version__,"coordinator_id":self.coordinator_id}
+            if method=="GET" and path=="/v1/network/parameters":
+                active_config=self.governance_config if self.governance_version else None
+                if active_config:
+                    active_config={key:active_config[key] for key in ("format_version","version","effective_at","parameters","signature")}
+                return 200,{"active_version":self.governance_version,"governance":active_config,
+                            "parameters":self.network_parameters,"effective_at":active_config.get("effective_at") if active_config else None}
             if method == "GET" and path == "/v1/network/health":
                 local_online=db.execute("SELECT COUNT(*) FROM workers WHERE last_seen>?",(time.time()-30,)).fetchone()[0]
                 remote_online=db.execute("SELECT COUNT(*) FROM remote_workers WHERE last_seen>?",(time.time()-45,)).fetchone()[0]
@@ -1142,6 +1191,15 @@ class Coordinator:
             if method == "POST" and path == "/v1/workers/claim":
                 if role != "node" or body.get("worker_id") != principal: raise ApiError(403, "worker does not match authenticated node")
                 return self.claim_task(db, body)
+            if method=="POST" and path.startswith("/v1/tasks/") and path.endswith("/report"):
+                if role!="client": raise ApiError(403,"client signature required to report a result")
+                task_id=path.split("/")[3]
+                if body.get("owner_id")!=principal: raise ApiError(403,"report owner does not match authenticated client")
+                return self.report_worker_result(db,task_id,body,principal)
+            if method=="POST" and path.startswith("/v1/workers/") and path.endswith("/appeals"):
+                worker_id=path.split("/")[3]
+                if role!="node" or principal!=worker_id: raise ApiError(403,"Worker signature required to appeal")
+                return self.submit_worker_appeal(db,worker_id,body)
             if method == "POST" and path.startswith("/v1/tasks/") and path.endswith("/takeover"):
                 task_id=path.split("/")[3]
                 if role!="client" or principal!=body.get("owner_id"):
@@ -1182,12 +1240,19 @@ class Coordinator:
         now=time.time() if now is None else now
         active_local=db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status IN ('pending','running')",(worker_id,)).fetchone()[0]
         active_foreign=db.execute("SELECT COUNT(*) FROM foreign_tasks WHERE worker_id=? AND state IN ('queued','leased') AND deadline>?",(worker_id,now)).fetchone()[0]
-        concurrent_limit=1 if reputation<0.5 else 3
+        if reputation<0.5:
+            concurrent_limit=self.network_parameters["low_reputation_concurrent_limit"]
+            hourly_limit=self.network_parameters["low_reputation_hourly_limit"]
+        elif reputation<1.0:
+            concurrent_limit=self.network_parameters["standard_reputation_concurrent_limit"]
+            hourly_limit=self.network_parameters["standard_reputation_hourly_limit"]
+        else:
+            concurrent_limit=self.network_parameters["high_reputation_concurrent_limit"]
+            hourly_limit=self.network_parameters["high_reputation_hourly_limit"]
         if active_local+active_foreign>=concurrent_limit:
             return False
         completed_local=db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status='complete' AND t.created_at>?",(worker_id,now-3600)).fetchone()[0]
         completed_foreign=db.execute("SELECT COUNT(*) FROM foreign_tasks WHERE worker_id=? AND state='complete' AND completed_at>?",(worker_id,now-3600)).fetchone()[0]
-        hourly_limit=3 if reputation<0.5 else (10 if reputation<1.0 else 25)
         return completed_local+completed_foreign<hourly_limit
 
     def submit_task(self, db, body, source_ip=""):
@@ -1260,15 +1325,16 @@ class Coordinator:
                 chosen_two=select_independent_workers(candidates,workloads,2)
                 if len(chosen_two)==2:
                     selected.append((chosen_two[1],"auditor")); audit=True
-        fee=len(selected)
+        price_per_worker=self.network_parameters["worker_point_price"]
+        fee=len(selected)*price_per_worker
         self.ensure_account(db,owner)
         balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(owner,)).fetchone()[0]
         if balance<fee: raise ApiError(402,f"insufficient points: need {fee}, have {balance}")
         if any(not isinstance(envelopes.get(c["worker_id"]),dict) for c,_ in selected): raise ApiError(400,"missing assigned worker envelope")
         deadline=now+self.task_timeout
         db.execute("UPDATE accounts SET balance=balance-? WHERE account_id=?",(fee,owner))
-        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,client_device_group,client_network_group,privacy_mode,min_model_quality,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
-                   (task_id,owner,client_key,client_signing_key,client_device_group,client_network_group,privacy_mode,minimum_quality,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
+        db.execute("INSERT INTO tasks(task_id,owner_id,client_public_key,client_signing_public_key,client_device_group,client_network_group,privacy_mode,min_model_quality,price_per_worker,status,escrow,audit_required,created_at,deadline,declaration_json) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
+                   (task_id,owner,client_key,client_signing_key,client_device_group,client_network_group,privacy_mode,minimum_quality,price_per_worker,fee,int(audit),now,deadline,json.dumps(body,separators=(",",":"))))
         for candidate,role_name in selected:
             associated=(candidate["worker_id"]==owner or
                         bool(client_device_group and candidate.get("device_group")==client_device_group) or
@@ -1292,9 +1358,50 @@ class Coordinator:
         replicas=self.replicate_task(db,task_id,body)
         if self.peers and replicas+dispatched_replicas<1:
             raise ApiError(503,"no peer acknowledged durable task replica; escrow transaction rolled back")
-        return 201,{"task_id":task_id,"status":"pending","fee":fee,"audit_required":audit,"privacy_mode":privacy_mode,
+        return 201,{"task_id":task_id,"status":"pending","fee":fee,"worker_point_price":price_per_worker,"audit_required":audit,"privacy_mode":privacy_mode,
                     "attestation_simulated":any(c.get("attestation_simulated",False) for c,_ in selected),
                     "assigned_workers":[c["worker_id"] for c,_ in selected],"assigned_coordinators":[c["home_coord_id"] for c,_ in selected],"deadline":deadline}
+
+    def report_worker_result(self,db,task_id,body,owner_id):
+        reason=body.get("reason_code")
+        details=body.get("details","")
+        worker_id=self._id(body.get("worker_id"),"worker_id")
+        if reason not in ("incorrect_result","unsafe_output","policy_violation","other"):
+            raise ApiError(400,"reason_code must be incorrect_result, unsafe_output, policy_violation, or other")
+        if not isinstance(details,str) or len(details)>1000:
+            raise ApiError(400,"report details must be at most 1000 characters")
+        task=db.execute("SELECT owner_id,status FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+        if not task or task["owner_id"]!=owner_id or task["status"]!="complete":
+            raise ApiError(404,"completed task owned by this client not found")
+        assignment=db.execute("SELECT result_digest FROM task_workers WHERE task_id=? AND worker_id=?",(task_id,worker_id)).fetchone()
+        if not assignment or not assignment["result_digest"]:
+            raise ApiError(404,"Worker has no recorded result for this task")
+        report_id=secrets.token_urlsafe(18)
+        try:
+            db.execute("INSERT INTO abuse_reports(report_id,task_id,owner_id,worker_id,reason_code,details,result_digest,reputation_delta,status,created_at) VALUES(?,?,?,?,?,?,?,-0.1,'pending',?)",
+                       (report_id,task_id,owner_id,worker_id,reason,details,assignment["result_digest"],time.time()))
+        except sqlite3.IntegrityError as exc:
+            raise ApiError(409,"this client already reported this Worker result") from exc
+        self.adjust_reputation(db,worker_id,-0.1,task_id)
+        self.add_event(db,"worker_result_reported",{"report_id":report_id,"task_id":task_id,"worker_id":worker_id,"owner_id":owner_id,"delta":-0.1})
+        return 201,{"report_id":report_id,"status":"pending","worker_id":worker_id,"reputation_delta":-0.1}
+
+    def submit_worker_appeal(self,db,worker_id,body):
+        report_id=self._id(body.get("report_id"),"report_id")
+        statement=body.get("statement")
+        if not isinstance(statement,str) or not statement.strip() or len(statement)>2000:
+            raise ApiError(400,"appeal statement must be 1..2000 characters")
+        report=db.execute("SELECT worker_id,status,task_id FROM abuse_reports WHERE report_id=?",(report_id,)).fetchone()
+        if not report or report["worker_id"]!=worker_id:
+            raise ApiError(404,"appealable report not found for this Worker")
+        if report["status"]!="pending":
+            raise ApiError(409,"report is not awaiting an appeal")
+        appeal_id=secrets.token_urlsafe(18)
+        db.execute("INSERT INTO worker_appeals(appeal_id,report_id,worker_id,statement,created_at) VALUES(?,?,?,?,?)",
+                   (appeal_id,report_id,worker_id,statement.strip(),time.time()))
+        db.execute("UPDATE abuse_reports SET status='appealed' WHERE report_id=?",(report_id,))
+        self.add_event(db,"worker_appeal_submitted",{"appeal_id":appeal_id,"report_id":report_id,"worker_id":worker_id})
+        return 201,{"appeal_id":appeal_id,"report_id":report_id,"status":"pending_review"}
 
     def claim_task(self, db, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
@@ -1340,12 +1447,12 @@ class Coordinator:
         self.add_event(db,"federated_result_queued",{"task_id":task_id,"worker_id":worker_id,"origin":row["origin_coord_id"]})
         return 202,{"task_id":task_id,"status":"forward_pending"}
 
-    def award_worker(self, db, task_id, worker_id, coord_url):
+    def award_worker(self, db, task_id, worker_id, coord_url, amount=1):
         if coord_url and coord_url.rstrip("/") != self.public_url:
-            self.enqueue_federation(db,coord_url,"/v1/federation/credit",{"task_id":task_id,"worker_id":worker_id,"amount":1,"origin_coord_id":self.coordinator_id})
+            self.enqueue_federation(db,coord_url,"/v1/federation/credit",{"task_id":task_id,"worker_id":worker_id,"amount":amount,"origin_coord_id":self.coordinator_id})
         else:
             self.ensure_account(db,worker_id)
-            db.execute("UPDATE accounts SET balance=balance+1 WHERE account_id=?",(worker_id,))
+            db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(amount,worker_id))
 
     def adjust_reputation(self, db, worker_id, delta, task_id):
         db.execute("INSERT INTO reputation_changes(worker_id,task_id,delta,created_at) VALUES(?,?,?,?)",
@@ -1365,7 +1472,7 @@ class Coordinator:
 
     def submit_result(self, db, task_id, body):
         worker_id=self._id(body.get("worker_id"),"worker_id")
-        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,tw.reputation_eligible,tw.assigned_model_name,tw.assigned_quantization,tw.assigned_quality_tier,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json,t.min_model_quality FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
+        row=db.execute("SELECT tw.role,tw.state,tw.worker_coord_url,tw.reputation_eligible,tw.assigned_model_name,tw.assigned_quantization,tw.assigned_quality_tier,t.status,t.owner_id,t.audit_required,t.escrow,t.declaration_json,t.min_model_quality,t.price_per_worker FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.task_id=? AND tw.worker_id=?",(task_id,worker_id)).fetchone()
         if not row: raise ApiError(403,"worker is not assigned to this task")
         remote_assignment=row["worker_coord_url"] and row["worker_coord_url"].rstrip("/")!=self.public_url
         valid_lease=row["state"]=="leased" or (remote_assignment and row["state"]=="queued")
@@ -1437,10 +1544,10 @@ class Coordinator:
             for assignment in winners:
                 if assignment["reputation_eligible"]:
                     self.adjust_reputation(db,assignment["worker_id"],0.02,task_id)
-                self.award_worker(db,task_id,assignment["worker_id"],assignment["worker_coord_url"])
+                self.award_worker(db,task_id,assignment["worker_id"],assignment["worker_coord_url"],row["price_per_worker"])
             for assignment in losers:
                 self.adjust_reputation(db,assignment["worker_id"],-0.15,task_id)
-            settled_amount=len(winners)
+            settled_amount=len(winners)*row["price_per_worker"]
             refund=max(0,row["escrow"]-settled_amount)
             if refund:
                 db.execute("UPDATE accounts SET balance=balance+? WHERE account_id=?",(refund,row["owner_id"]))
@@ -1448,7 +1555,8 @@ class Coordinator:
         else:
             primary=next(a for a in assignments if a["role"]=="primary")
             # Reputation is earned only on an audited majority result; this one-worker mode has no majority.
-            self.award_worker(db,task_id,worker_id,row["worker_coord_url"])
+            settled_amount=row["price_per_worker"]
+            self.award_worker(db,task_id,worker_id,row["worker_coord_url"],settled_amount)
         db.execute("UPDATE tasks SET status='complete',result_json=? WHERE task_id=?",(primary["result_json"],task_id))
         db.execute("UPDATE task_workers SET envelope_json='{}',result_json=NULL WHERE task_id=?",(task_id,))
         self.add_event(db,"task_settled",{"task_id":task_id,"workers":[a["worker_id"] for a in assignments],"amount":settled_amount,"refund":max(0,row["escrow"]-settled_amount),"majority":bool(row["audit_required"])})
@@ -1496,7 +1604,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def _handle(self):
         try:
-            parsed=urlparse(self.path); length=int(self.headers.get("Content-Length","0"))
+            parsed=urlparse(self.path)
+            if parsed.path.startswith("/v1/"):
+                mismatch=compatibility_error(self.headers.get("X-VAI-Protocol"))
+                if mismatch:
+                    self._send(426,mismatch)
+                    return
+            length=int(self.headers.get("Content-Length","0"))
             if length>2_000_000: raise ApiError(413,"request too large")
             raw=self.rfile.read(length) if length else b""
             body=json.loads(raw.decode("utf-8")) if raw else {}
@@ -1553,7 +1667,17 @@ def main():
     parser.add_argument("--allow-simulated-attestation",action="store_true",default=os.environ.get("VAI_ALLOW_SIMULATED_ATTESTATION","0")=="1",help="DANGER: explicit loopback-only demo mode; production rejects simulated proofs")
     parser.add_argument("--admission-group-key-file",type=Path,help="shared secret file used by peers to compare pseudonymous worker IP groups")
     parser.add_argument("--allow-shared-ip-demo",action="store_true",help="DANGER: loopback demo only; ignores shared-IP worker conflicts")
+    parser.add_argument("--governance-config",type=Path,help="signed versioned network parameter file")
+    parser.add_argument("--governance-public-key",type=Path,help="pinned Ed25519 governance authority public key")
     args=parser.parse_args()
+    if bool(args.governance_config)!=bool(args.governance_public_key):
+        parser.error("--governance-config and --governance-public-key must be provided together")
+    governance_config=None
+    if args.governance_config:
+        try:
+            governance_config=load_governance_file(args.governance_config,args.governance_public_key)
+        except (OSError,ValueError) as exc:
+            parser.error(f"signed network-governance config rejected: {exc}")
     if not 0<=args.audit_probability<=1: parser.error("--audit-probability must be between 0 and 1")
     if args.task_timeout<=0: parser.error("--task-timeout must be positive")
     if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert and --tls-key must be provided together")
@@ -1586,7 +1710,7 @@ def main():
         parser.error(f"invalid attestation/admission configuration: {exc}")
     coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
                             args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url,
-                            roots,measurements,args.allow_simulated_attestation,group_key,args.allow_shared_ip_demo)
+                            roots,measurements,args.allow_simulated_attestation,group_key,args.allow_shared_ip_demo,governance_config)
     if coordinator.allow_dev_faucet:
         print("\n!!! DANGER: DEVELOPMENT FAUCET ENABLED !!!\nSynthetic points can be minted. Never expose this coordinator as production. Disable with VAI_ALLOW_DEV_FAUCET=0.\n",flush=True)
     else:

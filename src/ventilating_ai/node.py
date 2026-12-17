@@ -18,6 +18,7 @@ from .model_adapter import run_local_model
 from .federation import FederationError, Seed, read_seed_entries, verify_coordinator_pin
 from .quality import validate_profile
 from .node_updater import mark_update_healthy, recover_pending_update, update_node
+from .governance import verify_and_store_peer_governance
 
 
 def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
@@ -116,12 +117,17 @@ def main():
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--model-timeout", type=float, default=120)
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
+    parser.add_argument("--governance-public-key",type=Path,help="pinned Ed25519 network-parameter authority key")
     parser.add_argument("--attestation-provider",type=Path,help="trusted local executable that reads a nonce JSON from stdin and writes an attestation proof JSON to stdout")
     parser.add_argument("--allow-simulated-confidential-execution",action="store_true",help="DANGER: explicitly permits unprotected software execution of simulated confidential tasks for demos only")
     parser.add_argument("--dashboard",action="store_true",help="serve a read-only node contribution dashboard on 127.0.0.1")
     parser.add_argument("--dashboard-port",type=int,default=8765)
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
+    parser.add_argument("--appeal-report-id",help="submit an appeal for a pending abuse report")
+    parser.add_argument("--appeal-statement",help="Worker's appeal statement")
     args = parser.parse_args()
+    if bool(args.appeal_report_id)!=bool(args.appeal_statement):
+        parser.error("--appeal-report-id and --appeal-statement must be used together")
     _activate_managed_release(args.data_dir/args.worker_id)
     if bool(args.auto_update_manifest)!=bool(args.update_public_key):
         parser.error("--auto-update-manifest and --update-public-key must be used together")
@@ -143,6 +149,22 @@ def main():
             verify_coordinator_pin(url,seed_by_url[url].fingerprint,args.ca_cert,expected_id=seed_by_url[url].coordinator_id)
             verified.add(url)
     node_dir = args.data_dir / args.worker_id
+    signing_key = load_or_create_signing(node_dir)
+    if args.appeal_report_id:
+        identity=("node",args.worker_id,signing_key)
+        for seed in seed_urls:
+            try:
+                verify_seed(seed)
+                _,result=request_json(seed,"POST",f"/v1/workers/{args.worker_id}/appeals",
+                                      {"report_id":args.appeal_report_id,"statement":args.appeal_statement},identity=identity,ca_cert=args.ca_cert)
+                print(json.dumps(result,indent=2));return
+            except ApiClientError as exc:
+                if "HTTP 426" in str(exc):
+                    raise SystemExit(f"Protocol incompatible: upgrade the Worker or Coordinator ({exc})") from exc
+                continue
+            except FederationError:
+                continue
+        raise SystemExit("No coordinator accepted the Worker appeal")
     encryption_key = load_or_create_rsa(node_dir)
     signing_key = load_or_create_signing(node_dir)
     device_key = load_or_create_signing(args.data_dir / ".device")
@@ -158,11 +180,20 @@ def main():
     for seed in seed_urls:
         try:
             verify_seed(seed)
+            _,governance=request_json(seed,"GET","/v1/network/parameters",ca_cert=args.ca_cert)
+            try:
+                verify_and_store_peer_governance(governance,args.governance_public_key,node_dir)
+            except (OSError,ValueError) as exc:
+                raise SystemExit(f"Coordinator network governance rejected: {exc}") from exc
             request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
             home_seed = seed
             print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
             break
-        except (ApiClientError,FederationError) as exc:
+        except ApiClientError as exc:
+            if "HTTP 426" in str(exc):
+                raise SystemExit(f"[{args.worker_id}] protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
+            print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+        except FederationError as exc:
             print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
     if home_seed is None:
         raise SystemExit("No seed coordinator accepted node registration")
@@ -232,7 +263,11 @@ def main():
                                          args.ollama_model, args.ollama_url, args.model_timeout, args.ca_cert,
                                          args.long_poll_seconds,args.allow_simulated_confidential_execution,
                                          args.model_quantization,args.model_quality_tier)
-                except (ApiClientError,FederationError):
+                except ApiClientError as exc:
+                    if "HTTP 426" in str(exc):
+                        raise SystemExit(f"[{args.worker_id}] protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
+                    continue
+                except FederationError:
                     continue
                 except Exception as exc:
                     # A task/model failure must not terminate the long-lived worker process.
