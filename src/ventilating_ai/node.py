@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--ca-cert", type=Path, help="CA certificate for an HTTPS coordinator")
     parser.add_argument("--attestation-provider",type=Path,help="trusted local executable that reads a nonce JSON from stdin and writes an attestation proof JSON to stdout")
     parser.add_argument("--allow-simulated-confidential-execution",action="store_true",help="DANGER: explicitly permits unprotected software execution of simulated confidential tasks for demos only")
+    parser.add_argument("--dashboard",action="store_true",help="serve a read-only node contribution dashboard on 127.0.0.1")
+    parser.add_argument("--dashboard-port",type=int,default=8765)
     parser.add_argument("--once", action="store_true", help="register and process at most one task")
     args = parser.parse_args()
     seed_entries = read_seed_entries(args.seeds_file)
@@ -128,6 +130,17 @@ def main():
     identity = ("node", args.worker_id, signing_key)
     last_attestation=0.0
     seed_cursor = 0
+    dashboard_server=None
+    if args.dashboard:
+        from .dashboard import start_dashboard
+        def fetch_dashboard_stats():
+            verify_seed(home_seed)
+            return request_json(home_seed,"GET",f"/v1/workers/{args.worker_id}/stats",identity=identity,ca_cert=args.ca_cert)[1]
+        try:
+            dashboard_server=start_dashboard(args.dashboard_port,fetch_dashboard_stats)
+            print(f"[{args.worker_id}] local dashboard: http://127.0.0.1:{args.dashboard_port}/",flush=True)
+        except OSError as exc:
+            print(f"[{args.worker_id}] dashboard unavailable ({type(exc).__name__}); worker continues",flush=True)
     try:
         while True:
             now = time.monotonic()
@@ -181,6 +194,10 @@ def main():
         print(f"[{args.worker_id}] stopping", flush=True)
     except ApiClientError as exc:
         raise SystemExit(f"[{args.worker_id}] coordinator error: {exc}") from exc
+    finally:
+        if dashboard_server:
+            dashboard_server.shutdown()
+            dashboard_server.server_close()
 
 
 if __name__ == "__main__":

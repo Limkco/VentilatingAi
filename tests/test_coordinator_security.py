@@ -70,6 +70,32 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             return self.coord.submit_task(db, task)
 
+    def test_worker_stats_are_private_to_the_worker_and_report_earnings(self):
+        with self.coord.connect() as db:
+            db.execute("UPDATE accounts SET balance=7 WHERE account_id='worker-a'")
+            db.execute("UPDATE workers SET reputation=0.42 WHERE worker_id='worker-a'")
+            db.execute("INSERT INTO reputation_changes(worker_id,task_id,delta,created_at) VALUES('worker-a','sample',0.02,?)",(time.time(),))
+        code,stats=self.coord.handle("GET","/v1/workers/worker-a/stats",{}, {},("node","worker-a"))
+        self.assertEqual(code,200)
+        self.assertEqual(stats["points_earned"],7)
+        self.assertEqual(stats["reputation"],0.42)
+        self.assertEqual(stats["reputation_change_30d"],0.02)
+        with self.assertRaises(ApiError) as caught:
+            self.coord.handle("GET","/v1/workers/worker-a/stats",{}, {},("node","worker-b"))
+        self.assertEqual(caught.exception.status,403)
+
+    def test_public_health_is_anonymous_aggregate_without_identity_fields(self):
+        self._create_task("private-health-sample")
+        with self.coord.connect() as db:
+            db.execute("UPDATE tasks SET status='complete' WHERE task_id='private-health-sample'")
+        code,health=self.coord.handle("GET","/v1/network/health",{}, {},None)
+        self.assertEqual(code,200)
+        self.assertEqual(health["online_nodes"],3)
+        self.assertEqual(health["tasks_succeeded"],1)
+        self.assertEqual(health["success_rate"],1.0)
+        self.assertFalse(any(key in health for key in ("worker_ids","owner_ids","tasks","prompts","results","task_ids")))
+        self.assertIn("this coordinator",health["task_metrics_scope"])
+
     def _signed_result(self, task_id, worker_id, result_digest):
         _, signing = self.workers[worker_id]
         fields = {"task_id": task_id, "worker_id": worker_id,

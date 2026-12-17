@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS registration_attempts (
 CREATE TABLE IF NOT EXISTS attestation_challenges (
  worker_id TEXT PRIMARY KEY, nonce TEXT NOT NULL UNIQUE, issued_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS reputation_changes (
+ worker_id TEXT NOT NULL, task_id TEXT NOT NULL, delta REAL NOT NULL, created_at REAL NOT NULL
+);
 """
 
 
@@ -430,6 +433,7 @@ class Coordinator:
         try: db.execute("INSERT INTO federation_reputation(task_id,worker_id,delta) VALUES(?,?,?)",(task_id,worker_id,delta))
         except sqlite3.IntegrityError: return 200,{"ok":True,"duplicate":True}
         db.execute("UPDATE workers SET reputation=MIN(5.0,MAX(0.0,reputation+?)) WHERE worker_id=?",(delta,worker_id))
+        db.execute("INSERT INTO reputation_changes(worker_id,task_id,delta,created_at) VALUES(?,?,?,?)",(worker_id,task_id,delta,time.time()))
         self.add_event(db,"federated_reputation_update",{"task_id":task_id,"worker_id":worker_id,"delta":delta,"origin":peer_id})
         return 200,{"ok":True,"reputation_updated":True}
 
@@ -492,7 +496,7 @@ class Coordinator:
     def authorize(self, method, target, headers, raw_body):
         """Verify replay-protected request signature. Only health/key bootstrap are public."""
         path = urlparse(target).path
-        if (method == "GET" and path in ("/health", "/v1/ledger/public-key", "/v1/coordinator/public-key")) or path in (
+        if (method == "GET" and path in ("/health", "/v1/network/health", "/v1/ledger/public-key", "/v1/coordinator/public-key")) or path in (
                 "/v1/workers/register", "/v1/clients/register"):
             return None
         if path.startswith("/v1/federation/"):
@@ -659,6 +663,18 @@ class Coordinator:
             role, principal = auth if auth else (None, None)
             if method == "GET" and path == "/health":
                 return 200, {"ok": True, "service": "ventilating-ai-coordinator"}
+            if method == "GET" and path == "/v1/network/health":
+                local_online=db.execute("SELECT COUNT(*) FROM workers WHERE last_seen>?",(time.time()-30,)).fetchone()[0]
+                remote_online=db.execute("SELECT COUNT(*) FROM remote_workers WHERE last_seen>?",(time.time()-45,)).fetchone()[0]
+                since=time.time()-24*3600
+                completed=db.execute("SELECT COUNT(*) FROM tasks WHERE status='complete' AND created_at>=?",(since,)).fetchone()[0]
+                failed=db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('expired','rejected') AND created_at>=?",(since,)).fetchone()[0]
+                terminal=completed+failed
+                return 200,{"online_nodes":local_online+remote_online,"tasks_succeeded":completed,
+                            "tasks_failed":failed,"tasks_total":terminal,
+                            "success_rate":round(completed/terminal,4) if terminal else None,
+                            "task_metrics_scope":"this coordinator; no task content or identities",
+                            "window_hours":24,"generated_at":int(time.time())}
             if method == "GET" and path == "/v1/coordinator/public-key":
                 return 200, {"coordinator_id":self.coordinator_id,
                               "public_key":public_pem(self.federation_key.public_key()),
@@ -739,6 +755,20 @@ class Coordinator:
                 self.add_event(db, "dev_credit_grant", {"account_id": account, "amount": amount})
                 balance = db.execute("SELECT balance FROM accounts WHERE account_id=?", (account,)).fetchone()[0]
                 return 200, {"account_id": account, "balance": balance, "development_only": True}
+            if method == "GET" and path.startswith("/v1/workers/") and path.endswith("/stats"):
+                worker_id=path.split("/")[3]
+                if role!="node" or principal!=worker_id: raise ApiError(403,"worker stats are available only to that signed-in node")
+                worker=db.execute("SELECT reputation,last_seen FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+                if not worker: raise ApiError(404,"worker is not registered")
+                self.ensure_account(db,worker_id)
+                balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(worker_id,)).fetchone()[0]
+                local_tasks=db.execute("SELECT COUNT(*) FROM task_workers tw JOIN tasks t USING(task_id) WHERE tw.worker_id=? AND t.status='complete'",(worker_id,)).fetchone()[0]
+                foreign_tasks=db.execute("SELECT COUNT(*) FROM foreign_tasks WHERE worker_id=? AND state='complete'",(worker_id,)).fetchone()[0]
+                delta=db.execute("SELECT COALESCE(SUM(delta),0) FROM reputation_changes WHERE worker_id=? AND created_at>?",(worker_id,time.time()-30*86400)).fetchone()[0]
+                return 200,{"worker_id":worker_id,"online":worker["last_seen"]>time.time()-30,
+                            "completed_tasks":local_tasks+foreign_tasks,"points_earned":balance,
+                            "reputation":worker["reputation"],"reputation_change_30d":round(delta,4),
+                            "reputation_history_since":"0.4.0 upgrade"}
             if method == "GET" and path.startswith("/v1/workers/") and path.endswith("/balance"):
                 worker_id=path.split("/")[3]
                 if role not in ("node","client") or (role=="node" and principal!=worker_id): raise ApiError(403,"worker balance is available only to participants")
@@ -930,6 +960,8 @@ class Coordinator:
             db.execute("UPDATE accounts SET balance=balance+1 WHERE account_id=?",(worker_id,))
 
     def adjust_reputation(self, db, worker_id, delta, task_id):
+        db.execute("INSERT INTO reputation_changes(worker_id,task_id,delta,created_at) VALUES(?,?,?,?)",
+                   (worker_id,task_id,delta,time.time()))
         local = db.execute("SELECT 1 FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
         if local:
             if delta < 0:

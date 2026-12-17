@@ -105,3 +105,13 @@ Federation peer 的 IP 组标签以 HMAC 形式传播。要跨协调器识别相
 **Docker Compose 演示是否已验证？** 仓库现有环境中 Docker 不可用，Compose/跨机器容器演示尚未实际运行。请勿把 YAML 解析或本机进程演示当作生产部署验证。
 
 更多技术边界见 [`decentralized-ai-blueprint.md`](decentralized-ai-blueprint.md) 和 [`security-review.md`](security-review.md)。
+
+## Install and dashboard (0.4.0)
+
+On Linux/macOS, use `scripts/install_node.sh`; on Windows PowerShell, use `scripts/install_node.ps1`. Both installers require a coordinator seed file with pinned fingerprints from a trusted operator, create a venv and persistent worker keys, detect Ollama, and register/start the node. Do not obtain or accept pins solely from an untrusted network connection. Full one-command examples and OS prerequisites are in the README.
+
+Pass `--dashboard` to a running node to start the read-only contribution page at `http://127.0.0.1:8765/`. It is bound to loopback and reports only that node's tasks, point balance and reputation. The 30-day reputation delta starts collecting after upgrading to 0.4.0; older changes are not recoverable.
+
+The anonymous `GET /v1/network/health` endpoint exposes only coordinator-level aggregates: cached online node count and 24-hour completion rate/counts. It does not return task or participant identifiers or task content; these are not globally reconciled network-consensus metrics.
+
+Client task shortcuts: `ask --template translate --target-language French --text ...`, `ask --template summarize --text ...`, and `ask --template explain-code --text ...`. These are prompt templates, not specialist models or guarantees of correctness.
