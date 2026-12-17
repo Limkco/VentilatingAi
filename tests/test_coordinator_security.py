@@ -96,6 +96,19 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertFalse(any(key in health for key in ("worker_ids","owner_ids","tasks","prompts","results","task_ids")))
         self.assertIn("this coordinator",health["task_metrics_scope"])
 
+    def _register_extra_worker(self,worker_id):
+        root=Path(self.temp.name)
+        enc=load_or_create_rsa(root/worker_id/"enc")
+        sign=load_or_create_signing(root/worker_id/"sign")
+        device=load_or_create_signing(root/worker_id/"device")
+        reg={"worker_id":worker_id,"encryption_public_key":public_pem(enc.public_key()),
+             "signing_public_key":public_pem(sign.public_key()),"device_public_key":public_pem(device.public_key())}
+        reg["proof"]=b64(sign.sign(canonical_json(reg)))
+        reg["device_proof"]=b64(device.sign(canonical_json({"role":"worker","identity_id":worker_id,"device_public_key":reg["device_public_key"]})))
+        with self.coord.connect() as db:
+            self.coord.register_worker(db,reg,source_ip="198.51.100.44")
+        self.workers[worker_id]=(enc,sign)
+
     def _signed_result(self, task_id, worker_id, result_digest):
         _, signing = self.workers[worker_id]
         fields = {"task_id": task_id, "worker_id": worker_id,
@@ -151,6 +164,53 @@ class CoordinatorSecurityTests(unittest.TestCase):
         with self.coord.connect() as db:
             self.assertIsNone(db.execute("SELECT 1 FROM tasks WHERE task_id='requires-three-workers'").fetchone())
             self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],20)
+
+    def test_offline_assignee_is_replaced_without_new_escrow_or_duplicate_reward(self):
+        self._register_extra_worker("worker-d")
+        _,accepted=self._create_task("offline-reassignment")
+        lost=accepted["assigned_workers"][0]
+        with self.coord.connect() as db:
+            claim=self.coord.claim_task(db,{"worker_id":lost})[1]["task"]
+            self.assertEqual(claim["task_id"],"offline-reassignment")
+            db.execute("UPDATE workers SET last_seen=? WHERE worker_id=?",(time.time()-60,lost))
+            self.coord.expire_tasks(db)
+            assignments=db.execute("SELECT worker_id,state FROM task_workers WHERE task_id=?",("offline-reassignment",)).fetchall()
+            owner_balance=db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0]
+        self.assertEqual(owner_balance,17)  # one 3-point escrow; no replacement fee
+        self.assertEqual(next(row["state"] for row in assignments if row["worker_id"]==lost),"expired")
+        active=[row["worker_id"] for row in assignments if row["state"]!="expired"]
+        self.assertEqual(len(active),3)
+        self.assertNotIn(lost,active)
+        self.assertEqual(len(set(active)),3)
+        with self.coord.connect() as db:
+            with self.assertRaises(ApiError) as caught:
+                self.coord.submit_result(db,"offline-reassignment",self._signed_result("offline-reassignment",lost,"a"*64))
+            self.assertEqual(caught.exception.status,409)
+        for worker_id in active:
+            with self.coord.connect() as db:
+                self.coord.claim_task(db,{"worker_id":worker_id})
+                code,result=self.coord.submit_result(db,"offline-reassignment",self._signed_result("offline-reassignment",worker_id,"b"*64))
+        self.assertEqual(code,200)
+        self.assertEqual(result["status"],"complete")
+        with self.coord.connect() as db:
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],17)
+            rewards={worker:db.execute("SELECT balance FROM accounts WHERE account_id=?",(worker,)).fetchone()[0] for worker in self.workers}
+        self.assertEqual(rewards[lost],0)
+        self.assertEqual(sum(rewards[worker] for worker in active),3)
+
+    def test_offline_task_waits_for_replacement_or_deadline_refunds_once(self):
+        _,accepted=self._create_task("offline-no-spare")
+        lost=accepted["assigned_workers"][0]
+        with self.coord.connect() as db:
+            self.coord.claim_task(db,{"worker_id":lost})
+            db.execute("UPDATE workers SET last_seen=? WHERE worker_id=?",(time.time()-60,lost))
+            self.coord.expire_tasks(db)
+            self.assertEqual(db.execute("SELECT status FROM tasks WHERE task_id='offline-no-spare'").fetchone()[0],"running")
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],17)
+            db.execute("UPDATE tasks SET deadline=? WHERE task_id='offline-no-spare'",(time.time()-1,))
+            self.coord.expire_tasks(db)
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(self.owner,)).fetchone()[0],20)
+            self.assertEqual(db.execute("SELECT balance FROM accounts WHERE account_id=?",(lost,)).fetchone()[0],0)
 
     def test_low_reputation_hourly_completion_limit_is_three(self):
         for index in range(3):
@@ -209,6 +269,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         self.assertEqual(len(accepted["assigned_workers"]), 3)
         for index, worker_id in enumerate(accepted["assigned_workers"]):
             with self.coord.connect() as db:
+                self.coord.claim_task(db,{"worker_id":worker_id})
                 code, result = self.coord.submit_result(db, "audit-mismatch", self._signed_result("audit-mismatch", worker_id, chr(97+index) * 64))
             if index < 2:
                 self.assertEqual(code, 202)
@@ -228,6 +289,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
         digests=["a"*64,"a"*64,"b"*64]
         for index, worker_id in enumerate(workers):
             with self.coord.connect() as db:
+                self.coord.claim_task(db,{"worker_id":worker_id})
                 code,result=self.coord.submit_result(db,"majority-result",self._signed_result("majority-result",worker_id,digests[index]))
         self.assertEqual(code,200)
         self.assertEqual(result["status"],"complete")

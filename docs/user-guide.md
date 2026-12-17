@@ -114,4 +114,6 @@ Pass `--dashboard` to a running node to start the read-only contribution page at
 
 The anonymous `GET /v1/network/health` endpoint exposes only coordinator-level aggregates: cached online node count and 24-hour completion rate/counts. It does not return task or participant identifiers or task content; these are not globally reconciled network-consensus metrics.
 
+A queued/leased assignment whose Worker heartbeat is stale for 30 seconds can be reassigned to an eligible online Worker with an unused pre-encrypted task envelope and distinct device/IP groups. Reassignment does not raise escrow or pay the offline Worker. If no eligible replacement is available, the task waits until its existing deadline and the existing timeout refund applies. The Coordinator retries checks periodically; this does not cancel computation already running at a remote Worker and is not a cross-Coordinator atomic recovery protocol. See [`coordinator-deployment.md`](coordinator-deployment.md) for seed operations and [`point-economy.md`](point-economy.md) for modeled point parameters and limitations.
+
 Client task shortcuts: `ask --template translate --target-language French --text ...`, `ask --template summarize --text ...`, and `ask --template explain-code --text ...`. These are prompt templates, not specialist models or guarantees of correctness.

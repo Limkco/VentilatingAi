@@ -122,6 +122,7 @@ Coordinator seeds/peer 配置文件每行必须含 URL、协调器 ID 与 Ed2551
 - 隐私档位中各角色可见内容矩阵见 [`docs/user-guide.md`](docs/user-guide.md)。多数结果只证明摘要一致，不能证明语义正确或抵御串谋。
 - 协调器对已固定 peer 的请求进行 Ed25519 签名互认；节点/客户端 API 请求使用 Ed25519 签名、时间戳和 nonce。TLS 仍必须用于公网传输。公钥引导 endpoint 只用于指纹核验。
 - 每协调器单独维护 SQLite 点数账户及签名哈希链；ledger summary 交换不是全局共识。配置的 peer 可镜像任务并靠 outbox 最终重试；home 协调器长期/永久丢失、网络分区自动选主、拜占庭容错和自动余额迁移均不保证。
+- 已领取任务的 Worker 心跳超过 30 秒过期时，Coordinator 尝试用同一已签名任务声明中预加密的 envelope 重派给未参与、设备/IP 组互异的本地在线 Worker；不增加 escrow。无可用替补时保留任务至原截止时间，再按超时规则退款。联邦旧 assignment 在原 Worker home Coordinator 的清理、Coordinator 故障和已完成 Worker 侧计算的补偿不构成跨协调器事务。
 - 输入密文在任务完成、拒绝或超时后清理；结果密文在客户端 ACK 后逻辑删除。WAL、磁盘快照与 SSD 写放大意味着不保证物理擦除。
 - 当前无模型执行沙箱、TEE、强反女巫凭证、密钥轮换和共识协议。协调器看到任务元数据；不要运行不可信模型代码或处理敏感数据。
 
@@ -142,4 +143,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
 
-用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，安全审查与已知边界见 [`docs/security-review.md`](docs/security-review.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。
+用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，公网种子协调器部署见 [`docs/coordinator-deployment.md`](docs/coordinator-deployment.md)，点数流转与模拟见 [`docs/point-economy.md`](docs/point-economy.md)，安全审查见 [`docs/security-review.md`](docs/security-review.md)。英语说明见 [`README.en.md`](README.en.md)。贡献及私密漏洞披露见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`SECURITY.md`](SECURITY.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。
