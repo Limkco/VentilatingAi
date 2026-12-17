@@ -1,0 +1,7 @@
+# Locked bootstrap/build frontend and backend for release builds.
+pip==26.3.1
+build==1.6.1
+setuptools==84.2.1
+wheel==0.48.0
+# build uses this TOML parser on Python versions below 3.11.
+tomli==2.5.0

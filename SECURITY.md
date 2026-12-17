@@ -2,7 +2,9 @@
 
 ## Supported versions
 
-Security fixes are currently accepted for the latest published release. At this time that is **v0.4.0**. Older versions may be affected and should be upgraded after preserving the required data and identity keys; see the release upgrade notes. There is no paid bug bounty or guaranteed service-level response commitment.
+Security fixes are currently accepted for the latest published release. At this time that is **v0.9.0**. Older versions may be affected and should be upgraded after preserving the required data and identity keys; see the release upgrade notes. There is no paid bug bounty or guaranteed service-level response commitment.
+
+**Dependency notice (2026-12-16):** v0.9.0 allowed `cryptography<47`; a preparation-time `pip-audit` scan reported advisories for a resolved `cryptography==46.0.7`. A proposed v0.9.1 preparation change raises the floor to 50.0.2, but that fix is not part of the published v0.9.0 release. Do not treat the proposed change as shipped until a new release is published.
 
 ## Report privately
 
