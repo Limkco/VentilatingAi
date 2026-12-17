@@ -387,6 +387,7 @@ class CoordinatorSecurityTests(unittest.TestCase):
             with self.assertRaises(ApiError) as caught:
                 self.coord.accept_federated_credit(db,{"task_id":"fake-task","worker_id":"worker-a","amount":1},"coord-peer")
             self.assertEqual(caught.exception.status,403)
+            self.assertEqual(caught.exception.code,"VAI-1403")
             balance=db.execute("SELECT balance FROM accounts WHERE account_id='worker-a'").fetchone()[0]
         self.assertEqual(balance,0)
 

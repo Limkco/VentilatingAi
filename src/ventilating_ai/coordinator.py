@@ -30,6 +30,8 @@ from .attestation import AttestationError, verify_attestation, load_pem_certific
 from .quality import QUALITY_RANK, meets_minimum, validate_profile
 from .protocol import compatibility_error, PROTOCOL_VERSION
 from .governance import DEFAULT_PARAMETERS, verify_governance_config, load_governance_file
+from .error_codes import error_code_for_status
+from .cli import VAIArgumentParser
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -156,6 +158,7 @@ CREATE TABLE IF NOT EXISTS federation_reputation_events (
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
         self.status, self.message = status, message
+        self.code=error_code_for_status(status)
 
 
 def select_independent_workers(candidates, workloads, needed, randomizer=None):
@@ -1608,6 +1611,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path.startswith("/v1/"):
                 mismatch=compatibility_error(self.headers.get("X-VAI-Protocol"))
                 if mismatch:
+                    mismatch["error_code"]="VAI-1426"
                     self._send(426,mismatch)
                     return
             length=int(self.headers.get("Content-Length","0"))
@@ -1628,11 +1632,11 @@ class Handler(BaseHTTPRequestHandler):
                     if result.get("task"):
                         break
             self._send(status,result)
-        except ApiError as exc: self._send(exc.status,{"error":exc.message})
-        except (ValueError,json.JSONDecodeError) as exc: self._send(400,{"error":f"invalid request: {exc}"})
+        except ApiError as exc: self._send(exc.status,{"error_code":exc.code,"error":exc.message})
+        except (ValueError,json.JSONDecodeError) as exc: self._send(400,{"error_code":"VAI-1400","error":f"invalid request: {exc}"})
         except BrokenPipeError: pass
         except Exception as exc:
-            print(f"request failed: {type(exc).__name__}: {exc}"); self._send(500,{"error":"internal coordinator error"})
+            print(f"request failed: {type(exc).__name__}: {exc}"); self._send(500,{"error_code":"VAI-1500","error":"internal coordinator error"})
     do_GET=_handle
     do_POST=_handle
 
@@ -1653,7 +1657,7 @@ def maintenance(coordinator, stop):
 def main():
     import os
     from . import __version__
-    parser=argparse.ArgumentParser(description=f"VentilatingAI {__version__} coordinator")
+    parser=VAIArgumentParser(description=f"VentilatingAI {__version__} coordinator")
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))

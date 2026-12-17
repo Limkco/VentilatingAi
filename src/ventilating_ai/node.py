@@ -19,6 +19,8 @@ from .federation import FederationError, Seed, read_seed_entries, verify_coordin
 from .quality import validate_profile
 from .node_updater import mark_update_healthy, recover_pending_update, update_node
 from .governance import verify_and_store_peer_governance
+from .idle_resources import IdleResourcePolicy, process_cpu_seconds, resident_memory_bytes
+from .cli import VAIArgumentParser
 
 
 def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
@@ -98,7 +100,7 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
 
 def main():
     from . import __version__
-    parser = argparse.ArgumentParser(description=f"VentilatingAI {__version__} worker node")
+    parser = VAIArgumentParser(description=f"VentilatingAI {__version__} worker node")
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", help="compatibility seed; prefer --seeds-file")
     parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin for a direct non-local coordinator URL")
@@ -106,6 +108,10 @@ def main():
     parser.add_argument("--worker-id", required=True)
     parser.add_argument("--data-dir", type=Path, default=Path(".vai/nodes"))
     parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--idle-cpu-percent-limit",type=float,default=5.0,help="best-effort maximum CPU share while idle (default 5%%)")
+    parser.add_argument("--idle-memory-limit-mb",type=float,default=256.0,help="idle RSS ceiling; Worker exits with VAI-5201 if exceeded")
+    parser.add_argument("--idle-sleep-after",type=float,default=300.0,help="automatically sleep after this many idle seconds")
+    parser.add_argument("--idle-sleep-seconds",type=float,default=15.0,help="automatic sleep interval; must be at most 20s to keep Worker liveness fresh")
     parser.add_argument("--long-poll-seconds", type=float, default=3.0, help="outbound task long-poll duration (0 disables long polling)")
     parser.add_argument("--ollama-model", help="local Ollama model tag; if unavailable, marked placeholder fallback is used")
     parser.add_argument("--model-name",help="self-reported model identity for task admission; defaults to --ollama-model or placeholder-v1")
@@ -128,6 +134,11 @@ def main():
     args = parser.parse_args()
     if bool(args.appeal_report_id)!=bool(args.appeal_statement):
         parser.error("--appeal-report-id and --appeal-statement must be used together")
+    try:
+        idle_policy=IdleResourcePolicy(args.idle_cpu_percent_limit,args.idle_memory_limit_mb,
+                                       args.idle_sleep_after,args.idle_sleep_seconds)
+    except ValueError as exc:
+        parser.error(str(exc))
     _activate_managed_release(args.data_dir/args.worker_id)
     if bool(args.auto_update_manifest)!=bool(args.update_public_key):
         parser.error("--auto-update-manifest and --update-public-key must be used together")
@@ -160,11 +171,11 @@ def main():
                 print(json.dumps(result,indent=2));return
             except ApiClientError as exc:
                 if "HTTP 426" in str(exc):
-                    raise SystemExit(f"Protocol incompatible: upgrade the Worker or Coordinator ({exc})") from exc
+                    raise SystemExit(f"VAI-1426 Protocol incompatible: upgrade the Worker or Coordinator ({exc})") from exc
                 continue
             except FederationError:
                 continue
-        raise SystemExit("No coordinator accepted the Worker appeal")
+        raise SystemExit("VAI-1503 No coordinator accepted the Worker appeal; check the report coordinator URL and Worker identity")
     encryption_key = load_or_create_rsa(node_dir)
     signing_key = load_or_create_signing(node_dir)
     device_key = load_or_create_signing(args.data_dir / ".device")
@@ -184,19 +195,19 @@ def main():
             try:
                 verify_and_store_peer_governance(governance,args.governance_public_key,node_dir)
             except (OSError,ValueError) as exc:
-                raise SystemExit(f"Coordinator network governance rejected: {exc}") from exc
+                raise SystemExit(f"VAI-5101 Coordinator network governance rejected: {exc}") from exc
             request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
             home_seed = seed
             print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
             break
         except ApiClientError as exc:
             if "HTTP 426" in str(exc):
-                raise SystemExit(f"[{args.worker_id}] protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
-            print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+                raise SystemExit(f"[{args.worker_id}] VAI-1426 protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
+            print(f"[{args.worker_id}] VAI-5102 seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
         except FederationError as exc:
-            print(f"[{args.worker_id}] seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+            print(f"[{args.worker_id}] VAI-5102 seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
     if home_seed is None:
-        raise SystemExit("No seed coordinator accepted node registration")
+        raise SystemExit("VAI-1503 No seed coordinator accepted node registration; check seed URLs, network, TLS, and coordinator health")
     model_profile=validate_profile(args.model_name or args.ollama_model or "placeholder-v1",
                                   args.model_quantization,args.model_quality_tier)
     request_json(home_seed,"POST","/v1/workers/model-profile",
@@ -210,6 +221,11 @@ def main():
     last_update_check=time.monotonic()
     seed_cursor = 0
     dashboard_server=None
+    idle_since=time.monotonic()
+    last_idle_sample=idle_since
+    last_idle_cpu=process_cpu_seconds()
+    memory_warning_printed=False
+    sleep_announced=False
     if args.dashboard:
         from .dashboard import start_dashboard
         def fetch_dashboard_stats():
@@ -265,25 +281,56 @@ def main():
                                          args.model_quantization,args.model_quality_tier)
                 except ApiClientError as exc:
                     if "HTTP 426" in str(exc):
-                        raise SystemExit(f"[{args.worker_id}] protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
+                        raise SystemExit(f"[{args.worker_id}] VAI-1426 protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
                     continue
                 except FederationError:
                     continue
                 except Exception as exc:
                     # A task/model failure must not terminate the long-lived worker process.
-                    print(f"[{args.worker_id}] task processing failed ({type(exc).__name__}); continuing", flush=True)
+                    print(f"[{args.worker_id}] VAI-5300 task processing failed ({type(exc).__name__}); continuing", flush=True)
                     break
                 if worked:
                     seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)
                     break
             if args.once:
                 break
-            if not worked:
-                time.sleep(max(0.05, args.poll_interval))
+            if worked:
+                idle_since=time.monotonic()
+                last_idle_sample=idle_since
+                last_idle_cpu=process_cpu_seconds()
+                memory_warning_printed=False
+                sleep_announced=False
+                continue
+            sampled_at=time.monotonic()
+            sampled_cpu=process_cpu_seconds()
+            wall_delta=sampled_at-last_idle_sample
+            cpu_delta=max(0.0,sampled_cpu-last_idle_cpu)
+            throttle=idle_policy.cpu_throttle_seconds(cpu_delta,wall_delta)
+            rss=resident_memory_bytes()
+            if idle_policy.over_memory_limit(rss):
+                rss_mb=rss/(1024*1024)
+                print(f"[{args.worker_id}] VAI-5201 idle RSS {rss_mb:.1f} MiB exceeds configured {args.idle_memory_limit_mb:.1f} MiB ceiling; exiting so the OS can reclaim memory",flush=True)
+                break
+            if rss is not None and not memory_warning_printed:
+                print(f"[{args.worker_id}] idle RSS {rss/(1024*1024):.1f} MiB; ceiling {args.idle_memory_limit_mb:.1f} MiB",flush=True)
+                memory_warning_printed=True
+            idle_duration=sampled_at-idle_since
+            if idle_policy.auto_sleep_due(idle_duration):
+                sleep_for=idle_policy.sleep_seconds
+                if not sleep_announced:
+                    print(f"[{args.worker_id}] VAI-5202 idle for {idle_duration:.0f}s; automatic sleep {sleep_for:.0f}s",flush=True)
+                    sleep_announced=True
+            else:
+                sleep_for=max(0.05,args.poll_interval,throttle)
+            last_idle_sample=sampled_at
+            last_idle_cpu=sampled_cpu
+            time.sleep(sleep_for)
     except KeyboardInterrupt:
         print(f"[{args.worker_id}] stopping", flush=True)
     except ApiClientError as exc:
         raise SystemExit(f"[{args.worker_id}] coordinator error: {exc}") from exc
+    except (OSError,ValueError) as exc:
+        raise SystemExit(f"[{args.worker_id}] VAI-1200 local Worker state/configuration error: {exc}") from exc
     finally:
         if dashboard_server:
             dashboard_server.shutdown()
