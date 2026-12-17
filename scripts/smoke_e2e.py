@@ -94,7 +94,7 @@ def main():
                      "--poll-interval","0.1","--long-poll-seconds","1"]
             children.append(subprocess.Popen(command,cwd=work,env=env,stdout=log_handles[-1],stderr=subprocess.STDOUT))
         for worker_id,worker_log in zip(worker_ids,worker_logs):
-            wait_for(f"{worker_id} registration",lambda p=worker_log,w=worker_id:p.exists() and f"registered at home coordinator" in p.read_text(encoding="utf-8",errors="replace"),30,[worker_log,coordinator_log])
+            wait_for(f"{worker_id} registration",lambda p=worker_log:p.exists() and any(marker in p.read_text(encoding="utf-8",errors="replace") for marker in ("registered with its home Coordinator","已向归属 Coordinator 注册")),30,[worker_log,coordinator_log])
         wait_for("three online Workers",lambda:all(child.poll() is None for child in children[1:]),5,worker_logs)
 
         owner="smoke-user"

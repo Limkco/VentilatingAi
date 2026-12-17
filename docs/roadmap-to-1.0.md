@@ -43,9 +43,21 @@ A 1.0 candidate is acceptable only when all of the following have evidence in a 
 
 | Release | Gate | Acceptance evidence |
 |---|---|---|
-| 0.8.0 | Usability and local operations | Smoke script covers package install, Worker registration, audited task completion, balances, and export/delete; error-code handbook matches API responses; idle target is ≤5% sampled CPU and ≤256 MiB RSS on the reference Linux environment; after 5 idle minutes the Worker sleeps in 15-second intervals and wakes before the 30-second liveness expiry. A Worker over its configured RSS ceiling exits so the OS can reclaim memory. |
-| 0.9.0 | Hardening and operator preview | Migration/backup restore tests, report/appeal review workflow, documented threat-model update, multi-host staging report, and first external security review. No claims of 1.0 until findings are resolved. |
+| 0.8.0 | Usability and local operations — released | Smoke script covers package install, Worker registration, audited task completion, balances, and export/delete; error-code handbook matches API responses; idle target is ≤5% sampled CPU and ≤256 MiB RSS on the reference Linux environment; after 5 idle minutes the Worker sleeps in 15-second intervals and wakes before the 30-second liveness expiry. A Worker over its configured RSS ceiling exits so the OS can reclaim memory. These are implementation targets, not long-duration certification. |
+| 0.9.0 | Testnet preparation and hardening — in progress | Ten independently operated test nodes complete onboarding and synthetic task settlement; seed on-call and cleanup runbooks are exercised; telemetry remains opt-in and payloads pass privacy review; English/Chinese CLI messages and plain/low-memory modes pass accessibility and compatibility tests; external review findings have owners and severity. |
 | 1.0.0 | Production acceptance | All six exit criteria above have release evidence, including real TEE, consensus properties, and independent cross-network tests. |
+
+## v0.9.0: final checklist before 1.0
+
+This checklist is deliberately stricter than “the tests pass”. Any unchecked item blocks a 1.0 claim:
+
+- [ ] **Testnet operations:** at least 10 genuinely independent operators/devices; at least 3 independent client task/settlement paths; distinct networks tested; seed primary/backup on-call and restore drill completed; incident and cleanup runbooks exercised.
+- [ ] **Telemetry/privacy:** opt-in defaults off in fresh installs; payload allowlist contains no prompts, results, account/Worker IDs, local paths, hostnames, IPs, stack traces, command arguments, or stable device IDs; disable takes effect immediately; endpoint and retention policy are documented.
+- [ ] **I18n/accessibility:** `en` and `zh` cover normal prompts and common errors; unknown locale safely falls back; plain mode uses no color/ANSI; keyboard-only and screen-reader review is recorded; no critical workflow relies on color or transient animation.
+- [ ] **Low-resource operation:** idle CPU/RSS measured on named devices for 24 hours; low-memory settings complete registration/task/settlement without OOM; automatic sleep wakes and heartbeats before liveness expiry; external model-server memory is measured separately.
+- [ ] **Security/privacy:** current threat model and data inventory reviewed; no unresolved critical/high external findings; key rotation, governance rollback, backup restoration, report moderation, remote retention, and incident response are proven in a staging exercise.
+- [ ] **Hard technical gates:** production real-TEE inference and attestation; explicit consensus safety/liveness evidence (not replication); independent cross-network/WAN tests under NAT, partitions, restarts and equivocation. These require separate design and review; v0.9 usability work does not satisfy them.
+- [ ] **Release hygiene:** supported OS/Python matrix green; clean install/upgrade/rollback; migration fixtures; reproducible artifacts and hashes; operator docs and error-code catalog match the shipped build; known limitations and deprecation/support policy approved.
 
 ## Review checklist for each gate
 

@@ -25,7 +25,9 @@ from .privacy_audit import PrivacyAuditLog
 from .governance import verify_and_store_peer_governance
 from .privacy_export import export_and_delete_user_data
 from .error_codes import error_code_for_status
-from .cli import VAIArgumentParser
+from .cli import VAIArgumentParser,add_accessibility_options,apply_client_low_memory_profile,configure_cli
+from .i18n import translate
+from .telemetry import TelemetrySettings,default_telemetry_path,install_crash_reporter
 
 
 def coordinator_entries(args):
@@ -73,7 +75,7 @@ def client_context(args, owner):
             registered += 1
         except ApiClientError as exc:
             if "HTTP 426" in str(exc):
-                raise SystemExit(friendly_api_error(exc)) from exc
+                raise SystemExit(friendly_api_error(exc,args.lang)) from exc
             continue
         except FederationError:
             continue
@@ -98,26 +100,30 @@ def request_any(args, method, path, payload, identity):
     raise last_error or ApiClientError("VAI-1503 no coordinator seeds configured")
 
 
-def friendly_api_error(exc):
+def friendly_api_error(exc,language="en"):
     text=str(exc)
-    if "HTTP 402" in text:
-        return f"{error_code_for_status(402)} 点数不足：先通过已完成任务获得点数，或仅在本机开发演示中使用 grant-demo。"
-    if "HTTP 429" in text:
-        return f"{error_code_for_status(429)} 请求触发速率/节点容量限制：稍后重试，或减少并发任务。"
-    if "HTTP 422" in text:
-        return f"{error_code_for_status(422)} 当前不支持所选隐私档位；P2/TEE 尚未启用，任务未托管且未扣点。"
-    if "HTTP 426" in text or "protocol_incompatible" in text:
-        return f"{error_code_for_status(426)} 协议版本不兼容：升级客户端、Worker 或 Coordinator，并确认双方支持相同 API protocol。"
-    if any(marker in text.lower() for marker in ("fingerprint mismatch","pin mismatch","pinned public-key fingerprint")):
-        return "VAI-5102 协调器指纹校验失败：通过独立可信渠道核对种子 URL、协调器 ID 和 SHA-256 指纹。"
-    if "HTTP 401" in text:
-        return f"{error_code_for_status(401)} 身份验证失败：检查客户端密钥、协调器种子指纹及系统时间。"
-    if "HTTP 409" in text and any(marker in text.lower() for marker in ("capacity","eligible","attestation","distinct devices","network addresses")):
-        return f"{error_code_for_status(409)} 当前没有满足隐私与独立性要求的节点：检查在线数量、attestation 证明、不同设备/IP 组和容量后重试。"
-    if "HTTP 409" in text:
-        return f"{error_code_for_status(409)} 请求与当前身份或任务状态冲突：确认 owner/worker ID 未被其他设备占用。"
-    if "urlopen" in text.lower() or "connection" in text.lower() or "timed out" in text.lower():
-        return f"VAI-1503 协调器暂时不可达：检查种子地址、网络和 TLS 证书后重试。"
+    lowered=text.lower()
+    if any(marker in lowered for marker in ("fingerprint mismatch","pin mismatch","pinned public-key fingerprint")):
+        return "VAI-5102 "+translate("pin_failed",language)
+    if "urlopen" in lowered or "connection" in lowered or "timed out" in lowered or "vai-1503" in lowered:
+        return "VAI-1503 "+translate("coordinator_unreachable",language)
+    if isinstance(exc,FederationError):
+        return f"VAI-1502 {translate('peer_error',language)}"
+    import re
+    match=re.search(r"HTTP ([0-9]{3})",text)
+    if not match:
+        return text
+    status=int(match.group(1))
+    keys={400:"invalid_request",401:"auth_failed",402:"points_insufficient",403:"permission_denied",
+          404:"not_found",410:"expired",413:"payload_large",422:"privacy_unsupported",
+          426:"protocol_upgrade",429:"rate_limited",500:"server_error",502:"coordinator_unreachable",
+          503:"coordinator_unreachable",504:"coordinator_unreachable"}
+    if status==409:
+        key="no_eligible_workers" if any(marker in lowered for marker in ("capacity","eligible","attestation","distinct devices","network addresses")) else "request_conflict"
+    else:
+        key=keys.get(status)
+    if key:
+        return f"{error_code_for_status(status)} {translate(key,language)}"
     return text
 
 
@@ -166,8 +172,8 @@ def _submit_and_wait(args, encryption_key, signing_key, identity, prompt, chunk_
                   "quality_tier":profile_by_id.get(wid,{}).get("model_quality_tier","unknown")}
                  for wid in accepted.get("assigned_workers",[])],
         args.privacy_mode,bool(getattr(args,"_prompt_redacted",False)),args.min_model_quality)
-    print(f"Task {chunk_number}/{chunk_count}: {task_id}")
-    print(f"Assigned: {', '.join(accepted['assigned_workers'])}; audit={accepted['audit_required']}; escrow={accepted['fee']} point(s)")
+    print(translate("task_progress",args.lang,current=chunk_number,total=chunk_count,task_id=task_id))
+    print(translate("task_assigned",args.lang,workers=', '.join(accepted['assigned_workers']),audit=accepted['audit_required'],fee=accepted['fee']))
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         try:
@@ -244,7 +250,7 @@ def command_ask(args, encryption_key, signing_key, identity):
         raise SystemExit("--chunk-size must be a positive integer")
     chunks = chunk_text(masked, args.chunk_size)
     if len(chunks) > 1:
-        print(f"Client-side chunking: {len(chunks)} pieces; each piece is assigned to a disjoint worker group.")
+        print(translate("chunking",args.lang,count=len(chunks)))
     base_url = None
     worker_directory = []
     for entry in coordinator_entries(args):
@@ -293,7 +299,7 @@ def command_ask(args, encryption_key, signing_key, identity):
     except ValueError as exc:
         raise SystemExit(f"Privacy-preserving chunk dispatch failed: {exc}; no task data was sent") from exc
     if mapping:
-        print(f"Client-side redaction: {len(mapping)} distinct value(s) masked; review that patterns caught the sensitive fields you intended.")
+        print(translate("redaction",args.lang,count=len(mapping)))
     results = []
     assigned = set()
     args._prompt_redacted=bool(mapping)
@@ -307,7 +313,7 @@ def command_ask(args, encryption_key, signing_key, identity):
                                             chunk, index, len(chunks), base_url, worker_groups[index-1])
         results.append(_restore_result(result, mapping))
         if accepted.get("settlement_pending"):
-            print("Recovered from a replica: result is available, but escrow/reputation settlement is pending manual origin reconciliation.")
+            print(translate("recovered_replica",args.lang))
         assigned.update(accepted.get("assigned_workers", []))
     if len(results)==1:
         final_result=results[0]
@@ -315,15 +321,15 @@ def command_ask(args, encryption_key, signing_key, identity):
         merged=merge_chunk_results(results,local_model=args.merge_local_model,
                                    local_model_url=args.merge_ollama_url,timeout=args.merge_timeout)
         final_result={"merged":merged,"chunks":results,"chunk_count":len(results)}
-        print(f"Chunk merge: {merged['merge_method']} (runs on this client only).")
+        print(translate("chunk_merge",args.lang,method=merged['merge_method']))
         if merged.get("merge_fallback"):
-            print("Local merge model unavailable; used deterministic ordered rules.")
-    print("Result:")
+            print(translate("merge_fallback",args.lang))
+    print(translate("result_label",args.lang))
     print(json.dumps(final_result, ensure_ascii=False, indent=2))
-    print("Signature: verified; each chunk result decrypted locally")
+    print(translate("signature_verified",args.lang))
     try:
         _, balance = request_any(args,"GET",f"/v1/accounts/{quote(args.owner)}/balance",None,identity)
-        print(f"Balance: {balance['balance']} point(s)")
+        print(translate("balance_label",args.lang,balance=balance['balance']))
         reps={}
         for entry in coordinator_entries(args):
             try:
@@ -332,14 +338,15 @@ def command_ask(args, encryption_key, signing_key, identity):
                 reps.update({w["worker_id"]:w["reputation"] for w in listed})
             except (ApiClientError,FederationError):
                 continue
-        print("Reputation: " + ", ".join(f"{wid}={reps.get(wid,'pending sync')}" for wid in sorted(assigned)))
+        print(translate("reputation_label",args.lang,values=', '.join(f"{wid}={reps.get(wid,'pending sync')}" for wid in sorted(assigned))))
     except (ApiClientError,FederationError):
-        print("Balance/reputation temporarily unavailable; run `balance` or `workers` to retry.")
+        print(translate("balance_unavailable",args.lang))
 
 
 def main():
     from . import __version__
     parser = VAIArgumentParser(description="VentilatingAI owner client")
+    add_accessibility_options(parser,low_memory=True)
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", default="http://127.0.0.1:8787")
     parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin when --coordinator is not in the seed file")
@@ -413,8 +420,34 @@ def main():
     report.add_argument("--details",default="")
     report.add_argument("--owner",default="alice")
 
+    telemetry=sub.add_parser("telemetry",help="manage explicit anonymous crash-telemetry opt-in")
+    telemetry_sub=telemetry.add_subparsers(dest="telemetry_action",required=True)
+    telemetry_sub.add_parser("status",help="show whether crash telemetry is enabled")
+    telemetry_enable=telemetry_sub.add_parser("enable",help="opt in and configure an HTTPS crash-report receiver")
+    telemetry_enable.add_argument("--endpoint",required=True)
+    telemetry_sub.add_parser("disable",help="turn off crash reporting immediately")
+
     args = parser.parse_args()
+    configure_cli(args)
     try:
+        if args.command=="telemetry":
+            settings=TelemetrySettings(default_telemetry_path())
+            if args.telemetry_action=="enable":
+                try:
+                    settings.enable(args.endpoint)
+                except ValueError as exc:
+                    raise SystemExit(f"VAI-1100 {translate('invalid_request',args.lang)} {exc}") from exc
+                print(translate("telemetry_enabled",args.lang))
+            elif args.telemetry_action=="disable":
+                settings.disable()
+                print(translate("telemetry_disabled_now",args.lang))
+            else:
+                print(translate("telemetry_enabled" if settings.load()["enabled"] else "telemetry_disabled",args.lang))
+            return
+        install_crash_reporter("client")
+        if args.low_memory and args.command=="ask":
+            apply_client_low_memory_profile(args)
+            print(translate("low_memory_client",args.lang))
         if args.command=="plugin":
             registry=args.state_dir/"plugins"
             if args.plugin_action=="install":
@@ -431,7 +464,7 @@ def main():
             try:
                 result=export_and_delete_user_data(args.state_dir,owner,destination)
             except (OSError,ValueError) as exc:
-                raise SystemExit(f"VAI-1200 Local export/delete failed; source data is retained unless deletion had already begun: {exc}") from exc
+                raise SystemExit(f"VAI-1200 {translate('state_error',args.lang)} {exc}") from exc
             print(json.dumps(result,ensure_ascii=False,indent=2))
             return
         if args.command=="audit":
@@ -474,9 +507,9 @@ def main():
             _, status = get_status(args, args.task_id, owner, identity)
             print(json.dumps(status, ensure_ascii=False, indent=2))
     except (ApiClientError,FederationError) as exc:
-        raise SystemExit(friendly_api_error(exc)) from exc
+        raise SystemExit(friendly_api_error(exc,args.lang)) from exc
     except (OSError,ValueError) as exc:
-        raise SystemExit(f"VAI-1200 Local client state or configuration error: {exc}") from exc
+        raise SystemExit(f"VAI-1200 {translate('state_error',args.lang)} {exc}") from exc
 
 
 if __name__ == "__main__":

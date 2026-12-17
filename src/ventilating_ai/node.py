@@ -19,8 +19,10 @@ from .federation import FederationError, Seed, read_seed_entries, verify_coordin
 from .quality import validate_profile
 from .node_updater import mark_update_healthy, recover_pending_update, update_node
 from .governance import verify_and_store_peer_governance
-from .idle_resources import IdleResourcePolicy, process_cpu_seconds, resident_memory_bytes
-from .cli import VAIArgumentParser
+from .idle_resources import IdleResourcePolicy, apply_worker_low_memory_profile, process_cpu_seconds, resident_memory_bytes
+from .cli import VAIArgumentParser,add_accessibility_options,configure_cli
+from .i18n import translate
+from .telemetry import install_crash_reporter
 
 
 def refresh_attestation(home_seed, worker_id, identity, provider, ca_cert=None):
@@ -101,6 +103,7 @@ def process_one(base_url, worker_id, encryption_key, signing_key, ollama_model=N
 def main():
     from . import __version__
     parser = VAIArgumentParser(description=f"VentilatingAI {__version__} worker node")
+    add_accessibility_options(parser,low_memory=True)
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--coordinator", help="compatibility seed; prefer --seeds-file")
     parser.add_argument("--coordinator-fingerprint", help="SHA-256 pin for a direct non-local coordinator URL")
@@ -132,6 +135,11 @@ def main():
     parser.add_argument("--appeal-report-id",help="submit an appeal for a pending abuse report")
     parser.add_argument("--appeal-statement",help="Worker's appeal statement")
     args = parser.parse_args()
+    configure_cli(args)
+    install_crash_reporter("worker")
+    if args.low_memory:
+        apply_worker_low_memory_profile(args)
+        print(translate("low_memory_worker",args.lang),flush=True)
     if bool(args.appeal_report_id)!=bool(args.appeal_statement):
         parser.error("--appeal-report-id and --appeal-statement must be used together")
     try:
@@ -171,11 +179,11 @@ def main():
                 print(json.dumps(result,indent=2));return
             except ApiClientError as exc:
                 if "HTTP 426" in str(exc):
-                    raise SystemExit(f"VAI-1426 Protocol incompatible: upgrade the Worker or Coordinator ({exc})") from exc
+                    raise SystemExit(f"VAI-1426 {translate('protocol_upgrade',args.lang)} ({exc})") from exc
                 continue
             except FederationError:
                 continue
-        raise SystemExit("VAI-1503 No coordinator accepted the Worker appeal; check the report coordinator URL and Worker identity")
+        raise SystemExit(f"VAI-1503 {translate('coordinator_unreachable',args.lang)}")
     encryption_key = load_or_create_rsa(node_dir)
     signing_key = load_or_create_signing(node_dir)
     device_key = load_or_create_signing(args.data_dir / ".device")
@@ -195,19 +203,19 @@ def main():
             try:
                 verify_and_store_peer_governance(governance,args.governance_public_key,node_dir)
             except (OSError,ValueError) as exc:
-                raise SystemExit(f"VAI-5101 Coordinator network governance rejected: {exc}") from exc
+                raise SystemExit(f"VAI-5101 {translate('governance_rejected',args.lang)} {exc}") from exc
             request_json(seed, "POST", "/v1/workers/register", register, ca_cert=args.ca_cert)
             home_seed = seed
-            print(f"[{args.worker_id}] registered at home coordinator {seed}", flush=True)
+            print(f"[{args.worker_id}] {translate('worker_registered',args.lang)} {seed}", flush=True)
             break
         except ApiClientError as exc:
             if "HTTP 426" in str(exc):
-                raise SystemExit(f"[{args.worker_id}] VAI-1426 protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
-            print(f"[{args.worker_id}] VAI-5102 seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+                raise SystemExit(f"[{args.worker_id}] VAI-1426 {translate('protocol_upgrade',args.lang)} ({exc})") from exc
+            print(f"[{args.worker_id}] VAI-5102 {translate('seed_pin_warning',args.lang)} ({type(exc).__name__}): {seed}", flush=True)
         except FederationError as exc:
-            print(f"[{args.worker_id}] VAI-5102 seed unavailable or pin mismatch ({type(exc).__name__}); trying next: {seed}", flush=True)
+            print(f"[{args.worker_id}] VAI-5102 {translate('seed_pin_warning',args.lang)} ({type(exc).__name__}): {seed}", flush=True)
     if home_seed is None:
-        raise SystemExit("VAI-1503 No seed coordinator accepted node registration; check seed URLs, network, TLS, and coordinator health")
+        raise SystemExit(f"VAI-1503 {translate('coordinator_unreachable',args.lang)}")
     model_profile=validate_profile(args.model_name or args.ollama_model or "placeholder-v1",
                                   args.model_quantization,args.model_quality_tier)
     request_json(home_seed,"POST","/v1/workers/model-profile",
@@ -281,13 +289,13 @@ def main():
                                          args.model_quantization,args.model_quality_tier)
                 except ApiClientError as exc:
                     if "HTTP 426" in str(exc):
-                        raise SystemExit(f"[{args.worker_id}] VAI-1426 protocol incompatible; upgrade the Worker or Coordinator: {exc}") from exc
+                        raise SystemExit(f"[{args.worker_id}] VAI-1426 {translate('protocol_upgrade',args.lang)} ({exc})") from exc
                     continue
                 except FederationError:
                     continue
                 except Exception as exc:
                     # A task/model failure must not terminate the long-lived worker process.
-                    print(f"[{args.worker_id}] VAI-5300 task processing failed ({type(exc).__name__}); continuing", flush=True)
+                    print(f"[{args.worker_id}] VAI-5300 {translate('worker_task_failed',args.lang)} ({type(exc).__name__})", flush=True)
                     break
                 if worked:
                     seed_cursor = (seed_urls.index(seed) + 1) % len(seed_urls)
@@ -309,16 +317,16 @@ def main():
             rss=resident_memory_bytes()
             if idle_policy.over_memory_limit(rss):
                 rss_mb=rss/(1024*1024)
-                print(f"[{args.worker_id}] VAI-5201 idle RSS {rss_mb:.1f} MiB exceeds configured {args.idle_memory_limit_mb:.1f} MiB ceiling; exiting so the OS can reclaim memory",flush=True)
+                print(f"[{args.worker_id}] VAI-5201 {translate('idle_memory_exceeded',args.lang)} ({rss_mb:.1f}/{args.idle_memory_limit_mb:.1f} MiB)",flush=True)
                 break
             if rss is not None and not memory_warning_printed:
-                print(f"[{args.worker_id}] idle RSS {rss/(1024*1024):.1f} MiB; ceiling {args.idle_memory_limit_mb:.1f} MiB",flush=True)
+                print(f"[{args.worker_id}] {translate('rss_status',args.lang,rss=rss/(1024*1024),limit=args.idle_memory_limit_mb)}",flush=True)
                 memory_warning_printed=True
             idle_duration=sampled_at-idle_since
             if idle_policy.auto_sleep_due(idle_duration):
                 sleep_for=idle_policy.sleep_seconds
                 if not sleep_announced:
-                    print(f"[{args.worker_id}] VAI-5202 idle for {idle_duration:.0f}s; automatic sleep {sleep_for:.0f}s",flush=True)
+                    print(f"[{args.worker_id}] VAI-5202 {translate('idle_sleep',args.lang)} ({idle_duration:.0f}s/{sleep_for:.0f}s)",flush=True)
                     sleep_announced=True
             else:
                 sleep_for=max(0.05,args.poll_interval,throttle)
@@ -326,11 +334,11 @@ def main():
             last_idle_cpu=sampled_cpu
             time.sleep(sleep_for)
     except KeyboardInterrupt:
-        print(f"[{args.worker_id}] stopping", flush=True)
+        print(f"[{args.worker_id}] {translate('worker_stopping',args.lang)}", flush=True)
     except ApiClientError as exc:
         raise SystemExit(f"[{args.worker_id}] coordinator error: {exc}") from exc
     except (OSError,ValueError) as exc:
-        raise SystemExit(f"[{args.worker_id}] VAI-1200 local Worker state/configuration error: {exc}") from exc
+        raise SystemExit(f"[{args.worker_id}] VAI-1200 {translate('state_error',args.lang)} {exc}") from exc
     finally:
         if dashboard_server:
             dashboard_server.shutdown()

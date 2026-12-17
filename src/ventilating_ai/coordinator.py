@@ -31,7 +31,10 @@ from .quality import QUALITY_RANK, meets_minimum, validate_profile
 from .protocol import compatibility_error, PROTOCOL_VERSION
 from .governance import DEFAULT_PARAMETERS, verify_governance_config, load_governance_file
 from .error_codes import error_code_for_status
-from .cli import VAIArgumentParser
+from .cli import VAIArgumentParser,add_accessibility_options,configure_cli
+from .telemetry import install_crash_reporter
+from .i18n import translate
+from .idle_resources import apply_coordinator_low_memory_profile
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -234,6 +237,10 @@ class Coordinator:
 
     def connect(self):
         db = sqlite3.connect(self.database, timeout=15, isolation_level="IMMEDIATE")
+        if getattr(self,"low_memory",False):
+            db.execute("PRAGMA cache_size=-8192")
+            db.execute("PRAGMA temp_store=FILE")
+            db.execute("PRAGMA mmap_size=0")
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         return db
@@ -1658,6 +1665,7 @@ def main():
     import os
     from . import __version__
     parser=VAIArgumentParser(description=f"VentilatingAI {__version__} coordinator")
+    add_accessibility_options(parser,low_memory=True)
     parser.add_argument("--version",action="version",version=f"VentilatingAI {__version__}")
     parser.add_argument("--host",default="127.0.0.1"); parser.add_argument("--port",type=int,default=8787)
     parser.add_argument("--db",type=Path,default=Path(".vai/coordinator.sqlite3")); parser.add_argument("--data-dir",type=Path,default=Path(".vai/coordinator"))
@@ -1674,6 +1682,8 @@ def main():
     parser.add_argument("--governance-config",type=Path,help="signed versioned network parameter file")
     parser.add_argument("--governance-public-key",type=Path,help="pinned Ed25519 governance authority public key")
     args=parser.parse_args()
+    configure_cli(args)
+    install_crash_reporter("coordinator")
     if bool(args.governance_config)!=bool(args.governance_public_key):
         parser.error("--governance-config and --governance-public-key must be provided together")
     governance_config=None
@@ -1715,10 +1725,14 @@ def main():
     coordinator=Coordinator(args.db,args.data_dir,args.allow_dev_faucet,args.audit_probability,args.task_timeout,
                             args.coordinator_id,public_url,peers,peer_fingerprints,peer_ids_by_url,
                             roots,measurements,args.allow_simulated_attestation,group_key,args.allow_shared_ip_demo,governance_config)
+    if args.low_memory:
+        apply_coordinator_low_memory_profile(coordinator)
+    if args.low_memory:
+        print("Low-memory Coordinator mode: SQLite cache capped at 8 MiB; temp storage uses disk.",flush=True)
     if coordinator.allow_dev_faucet:
-        print("\n!!! DANGER: DEVELOPMENT FAUCET ENABLED !!!\nSynthetic points can be minted. Never expose this coordinator as production. Disable with VAI_ALLOW_DEV_FAUCET=0.\n",flush=True)
+        print("\n!!! "+translate("coordinator_faucet_on",args.lang)+" Set VAI_ALLOW_DEV_FAUCET=0 to disable.\n",flush=True)
     else:
-        print("Development faucet disabled (production-safe default).",flush=True)
+        print(translate("coordinator_faucet_off",args.lang),flush=True)
     if coordinator.allow_simulated_attestation:
         print("\n!!! SIMULATED ATTESTATION DEMO ENABLED: NOT TEE SECURITY !!!\n",flush=True)
     if coordinator.allow_shared_ip_demo:
@@ -1729,7 +1743,7 @@ def main():
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(args.tls_cert,args.tls_key)
         server.socket=context.wrap_socket(server.socket,server_side=True); scheme="https"
     stop=threading.Event(); sweeper=threading.Thread(target=maintenance,args=(coordinator,stop),daemon=True); sweeper.start()
-    print(f"Coordinator listening at {scheme}://{args.host}:{args.port}; request signatures required (except health/bootstrap)",flush=True)
+    print(translate("coordinator_listening",args.lang,url=f"{scheme}://{args.host}:{args.port}"),flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally:
