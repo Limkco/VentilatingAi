@@ -1,8 +1,46 @@
-# VentilatingAI 0.4.0
+# VentilatingAI 0.9.1
 
 > **Execution flow:** a home Worker makes outbound connections to a Coordinator → the client signs and encrypts a text task → Workers execute locally (the Worker can read plaintext in `worker-visible` mode) → three result digests are compared by majority → points and reputation are settled → the client decrypts and merges results locally.
 
 VentilatingAI is an experimental self-hosted network for text inference. Points are internal, non-transferable accounting units: they are not cash, tokens, or redeemable. **This is not suitable for sensitive data or an untrusted public network without an operator trust decision.**
+
+## v0.9.1 controlled testnet: status, prerequisites, and joining
+
+v0.9.1 is released, but **there is currently no public testnet to join**: this repository does not publish a live seed URL/fingerprint, sign-up route, or test window. The checklist and commands below are for use after project maintainers announce an actual testnet. Example hostnames, IDs, and fingerprints are placeholders, not usable endpoints. Do not treat a local demo as a public testnet.
+
+### What maintainers must provide before opening a testnet
+
+1. **Seed Coordinators:** at least one stable, publicly reachable Coordinator (prefer primary/backup seeds under different operators), real DNS and valid TLS, persistent storage, protected identity keys and encrypted backups, monitoring, and a restore exercise. Publish the HTTPS URL, Coordinator ID, and SHA-256 fingerprint; distribute/confirm fingerprints through a separate trusted channel.
+2. **An independent first cohort:** recruit at least 10 independent Worker operators on distinct hosts and network paths, plus at least 3 independently operated client task/settlement paths. Multiple identities on one host do not count as independent. Name the test lead, primary/backup on-call, support/incident route, test window, and stop conditions.
+3. **Release and participant materials:** provide the approved v0.9.1 wheel and SHA256SUMS, supported platform/dependency information, pinned seed file, test terms, privacy/retention notice, abuse/appeal contact, synthetic-data-only rule, and dated reset/cleanup plan. Test points have no cash value. Never submit personal, confidential, or business data.
+4. **Additional prerequisites for TEE experiments:** provide supported physical TEE hardware and firmware/runtime, verifiable vendor attestation trust roots and revocation/update policy, a measured inference image and key-release path, and independent security review. This version has no TEE execution provider; an ordinary Worker or simulated quote is not a TEE test. Without this hardware, only non-TEE experiments are possible and the 1.0 TEE gate remains unmet.
+
+### Operator join steps (only after the testnet is announced)
+
+1. Download the wheel and SHA256SUMS from the [v0.9.1 release](https://github.com/Limkco/VentilatingAi/releases/tag/v0.9.1), and confirm the official release through the project’s trusted announcement channel:
+   ```bash
+   curl -fLO https://github.com/Limkco/VentilatingAi/releases/download/v0.9.1/ventilatingai-0.9.1-py3-none-any.whl
+   curl -fLO https://github.com/Limkco/VentilatingAi/releases/download/v0.9.1/SHA256SUMS
+   grep '  ventilatingai-0.9.1-py3-none-any.whl$' SHA256SUMS | sha256sum -c -
+   ```
+2. Obtain the real `seeds.txt` from maintainers through a **separate trusted channel**. Each line uses this format; the values are placeholders:
+   ```text
+   https://seed.example.net:8443 coord-example sha256:<64-hex-fingerprint>
+   ```
+   Verify the URL, Coordinator ID, and fingerprint against independently delivered project information. If the testnet uses a private CA, obtain and verify the CA certificate separately.
+3. Install the release wheel and start a Worker (Linux/macOS example):
+   ```bash
+   python3 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install --upgrade pip
+   python -m pip install ./ventilatingai-0.9.1-py3-none-any.whl
+   python -m ventilating_ai.node --seeds-file "$HOME/seeds.txt" \
+     --worker-id my-test-worker --data-dir "$HOME/.vai/nodes" --lang en --plain
+   ```
+   For real inference, install and start Ollama with a supported model, then pass `--ollama-model <installed-model-tag>`. Without it the Worker reports a placeholder fallback; that is not a real inference test. For a private CA, add `--ca-cert /path/to/verified-ca.pem`.
+4. Use only maintainer-provided synthetic tasks to check registration, heartbeat, execution, and settlement. Report issues through the announced incident route with version, OS, redacted logs, and reproduction steps. Never disclose Worker private keys, full IP addresses, task plaintext, or personal information.
+
+**TEE, consensus, and independent cross-network validation remain incomplete.** A loopback demo, multiple identities on one host, passing CI, or ordinary TLS does not satisfy those gates. See the [Coordinator deployment guide](docs/coordinator-deployment.md) for host, TLS, systemd, backup, and monitoring steps; the [testnet operations runbook](docs/testnet-operations.md) for onboarding, incident response, and cleanup; and [project status](docs/project-status.md) for current gates and limitations.
 
 ## Quick start: join an existing network
 

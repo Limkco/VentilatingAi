@@ -1,4 +1,4 @@
-# VentilatingAI 0.4.0
+# VentilatingAI 0.9.1
 
 > **执行逻辑链**
 >
@@ -15,6 +15,44 @@
 > ```
 
 个人自托管节点与文本问答的实验性实现。点数不可转让、不能提现、不上链。**P1 执行期间 Worker 会看到明文；不适合敏感数据或公网生产。**
+
+## v0.9.1 受控实验测试网：状态、前置条件与加入方法
+
+v0.9.1 已发布，但**本项目目前没有公开可加入的测试网**：仓库不提供可用的真实 seed 地址、指纹、报名入口或测试窗口。以下是测试网开放后供项目方和参与者执行的清单；示例域名、ID、指纹均为占位符，不能直接连接。不要自行把本地 demo 当成公网测试网。
+
+### 开放前项目方必须准备
+
+1. **种子协调器**：至少一台稳定、可从公网访问的 Coordinator（建议由不同运营方提供主备 seed），真实 DNS、有效 TLS、持久磁盘、受保护的身份密钥和加密备份、监控及恢复演练。公开 HTTPS URL、Coordinator ID 和 SHA-256 指纹；指纹必须经独立可信渠道分发，不能仅从首次连接获得。
+2. **首批独立参与者**：组织至少 10 位互不隶属的 Worker 运营者，使用不同主机和网络路径；准备至少 3 条独立客户端任务/结算路径。一个人或一台主机上的多个身份不计作独立节点。明确测试负责人、主备值班、支持/事故渠道、测试时间和停止条件。
+3. **测试材料和政策**：发布经独立渠道核验的 pinned seed 文件、批准的 v0.9.1 安装包与 `SHA256SUMS`、支持的平台/依赖、测试条款、隐私与保留期限、申诉/滥用联系渠道、合成数据要求，以及有日期的重置和清理计划。测试点数没有货币价值；不得提交真实个人信息、机密或业务数据。
+4. **TEE 专项实验的额外条件**：如要验证 TEE，项目方还须提供实际受支持的 TEE 硬件与固件/运行时、可验证的厂商证明信任根和撤销/更新策略、测量过的推理镜像及密钥释放路径，并安排独立安全审查。当前版本没有 TEE 执行器；普通 Worker 或模拟证明不构成 TEE 实测。无此硬件时只能做非 TEE 测试，不得宣称通过 1.0 的 TEE 门槛。
+
+### 运营方加入步骤（测试网正式开放后）
+
+1. 从 [v0.9.1 Release](https://github.com/Limkco/VentilatingAi/releases/tag/v0.9.1) 下载 wheel 和 `SHA256SUMS`，并通过项目方公布的可信发布渠道核对发布版本：
+   ```bash
+   curl -fLO https://github.com/Limkco/VentilatingAi/releases/download/v0.9.1/ventilatingai-0.9.1-py3-none-any.whl
+   curl -fLO https://github.com/Limkco/VentilatingAi/releases/download/v0.9.1/SHA256SUMS
+   grep '  ventilatingai-0.9.1-py3-none-any.whl$' SHA256SUMS | sha256sum -c -
+   ```
+2. 从项目方通过**独立可信渠道**取得真实 `seeds.txt`。每行格式如下；以下值仅为示例占位符：
+   ```text
+   https://seed.example.net:8443 coord-example sha256:<64-hex-fingerprint>
+   ```
+   确认 URL、Coordinator ID 和指纹与项目方单独发布的信息一致；如使用私有 CA，另行取得并核验 CA 文件。
+3. 安装发布 wheel 并启动 Worker（Linux/macOS 示例）：
+   ```bash
+   python3 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install --upgrade pip
+   python -m pip install ./ventilatingai-0.9.1-py3-none-any.whl
+   python -m ventilating_ai.node --seeds-file "$HOME/seeds.txt" \
+     --worker-id my-test-worker --data-dir "$HOME/.vai/nodes" --lang zh --plain
+   ```
+   使用真实模型需先按模型提供方说明安装并启动 Ollama，再传入 `--ollama-model <已安装模型标签>`；不提供模型时程序会明确使用 placeholder，不能算作真实推理测试。若为私有 CA，请增加 `--ca-cert /path/to/verified-ca.pem`。
+4. 仅使用项目方指定的合成任务完成注册、心跳、执行与结算验证；按项目方事故渠道报告版本、操作系统、脱敏日志和可复现步骤。不要公开 Worker 私钥、完整 IP、任务明文或个人信息。
+
+**TEE、共识和独立跨网络验证仍未完成。** Loopback demo、同一主机多身份、CI 通过或普通 TLS 均不能替代这些真实条件。完整 Coordinator 主机准备、TLS、systemd、备份和监控步骤见 [`docs/coordinator-deployment.md`](docs/coordinator-deployment.md)；招募、值班、故障处理和清理清单见 [`docs/testnet-operations.md`](docs/testnet-operations.md)；整体现状与 1.0 硬门槛见 [`docs/project-status.md`](docs/project-status.md)。
 
 ## 快速开始（Docker Compose）
 
@@ -56,7 +94,7 @@ python -m ventilating_ai.client --coordinator http://127.0.0.1:8787 \
 
 > 当前执行环境没有 Docker，因此 Compose 启动与两容器演示未实际运行；只验证了 Compose YAML 格式。真实部署请使用有效 TLS 证书、可互通的 HTTPS URL 和安全备份的协调器身份密钥。
 
-## 一键安装家庭节点（0.4.0）
+## 一键安装家庭节点
 
 节点安装器会检查 Python/Git、校验运营方提供的 pinned seed 文件、创建隔离虚拟环境和节点身份密钥、检测本机 Ollama，然后连接 Coordinator 注册并启动节点。安装命令**必须使用你通过可信渠道取得的 seeds 文件**（每行 `URL COORDINATOR_ID SHA256_FINGERPRINT`）；切勿从未验证的网络端点盲信任指纹。密钥和状态保存在用户目录：Linux/macOS `~/.local/share/ventilatingai`，Windows `%LOCALAPPDATA%\VentilatingAI`。
 
@@ -143,6 +181,6 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 GitHub Actions 在 Python 3.10、3.11、3.12 上运行 unittest。版本记录见 `CHANGELOG.md`；联邦协议/威胁边界见 `docs/decentralized-ai-blueprint.md`。
 
-v0.6.0 已发布，包含自报模型质量档位、签名模板插件、签名节点更新及本地隐私审计日志；运维边界与升级步骤见 [`docs/upgrade-0.6.0.md`](docs/upgrade-0.6.0.md)。模型与量化信息并非硬件证明，插件只支持声明式模板，不执行第三方代码。v0.7.0 已发布，补充协议版本协商、签名网络参数、举报与申诉记录，以及本地数据导出和注销能力，详见 [`docs/protocol-governance-abuse-privacy.md`](docs/protocol-governance-abuse-privacy.md)。v0.8.0 已发布，包含端到端冒烟流程、统一错误码和节点空闲资源控制；运行 `python scripts/smoke_e2e.py` 可验证本机安装到导出全流程。v0.9.0 开发线准备受控测试网、默认关闭的匿名崩溃遥测、CLI 中英提示及低资源模式。测试网值班/招募/清理手册见 [`docs/testnet-operations.md`](docs/testnet-operations.md)，遥测隐私说明见 [`docs/telemetry.md`](docs/telemetry.md)，v0.9 验收门槛与 1.0 最终清单见 [`docs/testnet-roadmap-0.9.md`](docs/testnet-roadmap-0.9.md) 及 [`docs/roadmap-to-1.0.md`](docs/roadmap-to-1.0.md)，资源策略和错误码见 [`docs/worker-resource-budgets.md`](docs/worker-resource-budgets.md) 与 [`docs/error-codes.md`](docs/error-codes.md)。
+v0.6.0 已发布，包含自报模型质量档位、签名模板插件、签名节点更新及本地隐私审计日志；运维边界与升级步骤见 [`docs/upgrade-0.6.0.md`](docs/upgrade-0.6.0.md)。模型与量化信息并非硬件证明，插件只支持声明式模板，不执行第三方代码。v0.7.0 已发布，补充协议版本协商、签名网络参数、举报与申诉记录，以及本地数据导出和注销能力，详见 [`docs/protocol-governance-abuse-privacy.md`](docs/protocol-governance-abuse-privacy.md)。v0.8.0 已发布，包含端到端冒烟流程、统一错误码和节点空闲资源控制；运行 `python scripts/smoke_e2e.py` 可验证本机安装到导出全流程。v0.9.0 已发布，准备受控测试网、默认关闭的匿名崩溃遥测、CLI 中英提示及低资源模式。最新发布为 v0.9.1，加入外部审计准备材料、哈希锁定依赖、SBOM/漏洞扫描与可复现发布流程；**目前还没有已开放的公共测试网，也没有已完成的外部审计、真实 TEE、共识或独立跨网络验证**。实验测试网的实际条件和 Worker 安装步骤见本页“v0.9.1 受控实验测试网”章节；值班/招募/清理手册见 [`docs/testnet-operations.md`](docs/testnet-operations.md)，遥测隐私说明见 [`docs/telemetry.md`](docs/telemetry.md)，v0.9 验收门槛与 1.0 最终清单见 [`docs/testnet-roadmap-0.9.md`](docs/testnet-roadmap-0.9.md) 及 [`docs/roadmap-to-1.0.md`](docs/roadmap-to-1.0.md)，资源策略和错误码见 [`docs/worker-resource-budgets.md`](docs/worker-resource-budgets.md) 与 [`docs/error-codes.md`](docs/error-codes.md)。项目现状和所需真实条件见 [`docs/project-status.md`](docs/project-status.md)。
 
 用户入门见 [`docs/user-guide.md`](docs/user-guide.md)，公网种子协调器部署见 [`docs/coordinator-deployment.md`](docs/coordinator-deployment.md)，点数流转与模拟见 [`docs/point-economy.md`](docs/point-economy.md)，安全审查见 [`docs/security-review.md`](docs/security-review.md)。英语说明见 [`README.en.md`](README.en.md)。贡献及私密漏洞披露见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`SECURITY.md`](SECURITY.md)。关键文件：`src/ventilating_ai/{coordinator,client,node,federation}.py`、`tests/`、`Dockerfile`、`docker-compose.yml`、`deploy/`、`scripts/start_federation.sh`。
