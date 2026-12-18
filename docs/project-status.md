@@ -12,15 +12,15 @@ This page records shipped implementation and evidence separately from plans and 
 - Identity and request signatures, replay protection, encrypted task envelopes, admission controls, protocol/version checks, and configurable TLS. For ordinary `worker-visible` work, the assigned Worker sees task plaintext while executing it.
 - Attestation certificate/nonce/measurement validation and confidential-task admission checks. A production enclave execution provider and hardware-backed key-release path are absent; real confidential work fails closed. Explicit loopback simulations are not TEE evidence.
 - CLI usability and operations work: English/Chinese prompts, plain output, low-resource profiles, opt-in-only crash telemetry, testnet runbooks, privacy/retention guidance, and an unpublished bilingual recruitment draft.
-- Release/supply-chain preparation: hash-pinned runtime, build, and security-tool locks; dependency audit and SBOM CI; reproducible-sdist normalization and checksum utilities. The release-tag workflow has not yet produced v0.9.1 artifacts.
+- Release/supply-chain preparation: hash-pinned runtime, build, and security-tool locks; dependency audit and SBOM CI; reproducible-sdist normalization and checksum utilities. The v0.9.1 tag workflow completed the two-build comparison, SBOM generation, checksum write/verification, and artifact upload.
 
 ## Releases and validation
 
-GitHub Releases published at the time of writing: **v0.4.0, v0.5.0, v0.6.0, v0.7.0, v0.8.0, and v0.9.0**. The latest published version is v0.9.0. PR #10's v0.9.1 preparation changes were merged to `main` as merge commit `8efb8fb`, but **v0.9.1 has not been published**.
+GitHub Releases published: **v0.4.0, v0.5.0, v0.6.0, v0.7.0, v0.8.0, v0.9.0, and v0.9.1**. The latest release is [v0.9.1](https://github.com/Limkco/VentilatingAi/releases/tag/v0.9.1), published from merge commit `33dee47` after PR #10 (`8efb8fb`) and PR #11 were merged.
 
-The repository test suite contains **101 tests**. The merged PR's GitHub Actions passed on Python 3.10, 3.11, and 3.12; dependency-audit and SBOM jobs also passed. Local dependency scans reported no known vulnerabilities in the three locked sets. These checks cover the repository and declared build/runtime environment; they are not an external security audit, signed provenance, or proof of an independent rebuild.
+The repository test suite contains **101 tests**. CI passed on Python 3.10, 3.11, and 3.12; dependency-audit and SBOM jobs passed. The v0.9.1 tag workflow performed the same-tag two-build comparison, generated CycloneDX SBOM and `SHA256SUMS`, verified the manifest, and uploaded the wheel, source archive, SBOM, and manifest. Local dependency scans reported no known vulnerabilities in the three locked sets. These checks are not an external security audit, signed provenance, or proof of independent rebuild agreement.
 
-The release workflow checks that the Git tag and `pyproject.toml` package version match. At the PR #10 merge commit, `pyproject.toml` and the package's default `__version__` still say `0.9.0`. Therefore do not tag/publish v0.9.1 from that commit: first land a release-version update to both metadata locations, then publish from that merged commit and verify the tag-triggered build, reproducibility comparison, SBOM, and `SHA256SUMS` assets. A source archive or GitHub release page alone is not a substitute for those artifacts.
+The release workflow enforces that the Git tag matches the `pyproject.toml` package version. PR #10 initially merged with package metadata at 0.9.0; PR #11 updated both package metadata and runtime version to 0.9.1 before the tag was created. For future releases, merge the version update first, then publish the matching tag and verify the tag-triggered workflow and uploaded artifacts.
 
 No external audit has been completed. No 10-independent-operator public testnet, production TEE workload, Byzantine consensus evidence, or independent cross-network validation has been completed. The bilingual recruitment text remains a draft and has not been published.
 
@@ -60,8 +60,8 @@ All three gates below require evidence from real systems and independent review;
 
 ## Next steps and non-goals
 
-- Keep feature work paused while release hygiene and testnet readiness are reviewed.
-- Resolve the v0.9.1 version/tag mismatch through a reviewed change before publishing the release; do not bypass the release workflow's version check.
+- Keep feature work paused until project owners provide real testnet conditions: seed Coordinator service(s), the first independent operator cohort, and supported TEE hardware for TEE experiments.
+- Do not open the controlled testnet until the operator, privacy, support, incident, and cleanup prerequisites in this README and the testnet runbook are met.
 - Approve external security review scope and provide auditors the exact commit, artifacts, hashes, configuration, and known-limitations register. The review remains pending until an independent report exists.
 - Treat real TEE, consensus, and cross-network validation as separate engineering and evidence programs, not promises implied by v0.9.1.
 - Preserve the existing boundaries: appeals are human-review intake only; local deletion does not erase coordinator/replica/log/backup copies; telemetry is off unless an operator explicitly enables it; no production confidentiality or service-level guarantee is claimed.

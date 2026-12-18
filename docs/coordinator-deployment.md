@@ -1,4 +1,4 @@
-# Deploy a public seed Coordinator (0.4.x)
+# Deploy a public seed Coordinator (v0.9.1)
 
 This is an operator runbook for one small, low-cost Linux VPS with a persistent disk and a DNS name. It deliberately uses the Coordinator's built-in TLS listener instead of an HTTP reverse proxy: the Coordinator uses the socket peer address for IP-group admission and registration limits, so a generic proxy would make every client appear to come from the proxy address unless trusted-proxy support is added. This service is experimental; one VPS is a single point of failure, not a production SLA.
 
@@ -58,7 +58,7 @@ Test renewal with the ACME client's staging/dry-run option before relying on it.
 Use a reviewed release/tag (rather than an unpinned development checkout) and record its commit. Keep source under `/opt/ventilatingai`, with writable state only under `/var/lib/vai`.
 
 ```sh
-sudo git clone --branch v0.4.0 --depth 1 https://github.com/Limkco/VentilatingAi.git /opt/ventilatingai
+sudo git clone --branch v0.9.1 --depth 1 https://github.com/Limkco/VentilatingAi.git /opt/ventilatingai
 sudo python3 -m venv /var/lib/vai/venv
 sudo chown -R vai:vai /var/lib/vai
 sudo -u vai /var/lib/vai/venv/bin/python -m pip install --upgrade pip
